@@ -1,5 +1,5 @@
 {
-  description = "cloaksh — hybrid Linux shell for AI agents on unkernel-rs";
+  description = "cloaksh: hybrid Linux shell for AI agents on unkernel-rs";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -21,8 +21,8 @@
             pkgs.gcc
             pkgs.gnumake
             pkgs.ripgrep
-            aarch64MuslCc
           ];
+          CROSS_CC = "${aarch64MuslCc}/bin/aarch64-unknown-linux-musl-gcc";
         };
       });
 }

@@ -4,7 +4,7 @@ Hybrid Linux shell for AI agents built on [`unkernel-rs`](https://github.com/NJa
 
 ## Overview
 
-`cloaksh` presents a real Linux shell to AI agents—with standard POSIX pipes, redirects, Copy-on-Write (`:cow`) workspaces, and snapshot-backed `undo` / `fork`—while bridging selected guest commands (`/usr/bin/<cmd>`) over `AF_VSOCK` directly to host-side Rust closures, policy-wrapped host CLIs, or external stdio MCP servers:
+`cloaksh` presents a real Linux shell to AI agents (with standard POSIX pipes, redirects, Copy-on-Write (`:cow`) workspaces, and snapshot-backed `undo` / `fork`) while bridging selected guest commands (`/usr/bin/<cmd>`) over `AF_VSOCK` directly to host-side Rust closures, policy-wrapped host CLIs, or external stdio MCP servers:
 
 - **Native host speed with `:cow` overlay awareness**: Heavy tools (`rg`) execute natively on the host CPU (~200–330× faster than guest-emulated `grep` on a 5.2 MiB corpus) while reflecting staged `:cow` creations, edits, and deletions accurately.
 - **Zero guest secrets**: API tokens and credentials stay strictly in host Rust memory or host-side child processes (`HostCommandSpec::with_secret_env` / `McpBridgeConfig::with_env`) and never enter guest RAM, `env`, `/proc`, or mounted filesystems. Subcommand policies (`allow` / `deny`) are enforced on the host before execution.
@@ -32,6 +32,16 @@ Hybrid Linux shell for AI agents built on [`unkernel-rs`](https://github.com/NJa
 |   - SnapshotHistory (WorkspaceFast :cow / FullRam kw_resume + USTAR) |
 |   - CLI (`exec` / `repl`) & stdio JSON-RPC 2.0 MCP server (`mcp`)    |
 +----------------------------------------------------------------------+
+```
+
+## Installation
+
+```bash
+# Prebuilt binary (Linux x86_64/aarch64, macOS aarch64, Windows x86_64)
+cargo binstall cloaksh
+
+# Or build from source (requires Rust 1.95+)
+cargo install cloaksh
 ```
 
 ## Library Usage
@@ -106,6 +116,12 @@ nix develop       # provides rustc, cargo, clippy, rustfmt, ripgrep, aarch64-mus
 make check        # cargo fmt --check + clippy -D warnings + unit tests + cargo package --list
 make test-e2e     # live VM E2E verification & benchmarks
 make guest        # rebuild guest/cloak-bridge.aarch64 from guest/cloak-bridge.c
+```
+
+## Release
+
+```bash
+gh workflow run release.yml --repo conao3/rust-cloaksh --ref master -f version_bump=patch
 ```
 
 ## License

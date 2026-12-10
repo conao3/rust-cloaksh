@@ -16,33 +16,33 @@ jobs:
     name: Build, Clippy, Unit & Packaging
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Run unit tests
-        run: cargo test --lib
+        run: cargo test --locked --lib
       - name: Verify crate packaging
-        run: cargo package --list --allow-dirty
+        run: cargo package --locked --list
 
   e2e:
     name: Live VM E2E Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
       - name: Cache unkernel artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: ~/.cache/unkernel-rs
           key: unkernel-rs-artifacts-v1
       - name: Install ripgrep
         run: sudo apt-get update && sudo apt-get install -y ripgrep
       - name: Run E2E tests
-        run: cargo test --release --test e2e -- --nocapture --test-threads=1
+        run: cargo test --locked --release --test e2e -- --nocapture --test-threads=1
