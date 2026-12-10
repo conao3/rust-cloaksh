@@ -10,8 +10,22 @@
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = import nixpkgs { inherit system; };
-        aarch64MuslCc = pkgs.pkgsCross.aarch64-multiplatform-musl.stdenv.cc;
+        cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
       in {
+        packages.default = pkgs.rustPlatform.buildRustPackage {
+          pname = cargoToml.package.name;
+          inherit (cargoToml.package) version;
+          src = ./.;
+          cargoLock.lockFile = ./Cargo.lock;
+          cargoTestFlags = [ "--lib" ];
+          meta = {
+            description = cargoToml.package.description;
+            homepage = cargoToml.package.repository;
+            license = pkgs.lib.licenses.asl20;
+            mainProgram = "cloaksh";
+          };
+        };
+
         devShells.default = pkgs.mkShell {
           packages = [
             pkgs.rustc
@@ -22,7 +36,8 @@
             pkgs.gnumake
             pkgs.ripgrep
           ];
-          CROSS_CC = "${aarch64MuslCc}/bin/aarch64-unknown-linux-musl-gcc";
+          CROSS_CC = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux
+            "${pkgs.pkgsCross.aarch64-multiplatform-musl.stdenv.cc}/bin/aarch64-unknown-linux-musl-gcc";
         };
       });
 }
