@@ -14,7 +14,7 @@ use crate::protocol::{
     write_frame,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
@@ -323,17 +323,24 @@ struct StdinQueue {
 
 struct StdinQueueInner {
     bytes: VecDeque<u8>,
+    spill: Option<std::fs::File>,
+    spill_read_pos: u64,
+    spill_write_pos: u64,
     eof: bool,
     closed_by_reader: bool,
 }
 
 const MAX_STDIN_BUFFER: usize = 512 * 1024;
+const MAX_STDIN_SPILL_BYTES: u64 = 64 * 1024 * 1024;
 
 impl StdinQueue {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             buf: Mutex::new(StdinQueueInner {
                 bytes: VecDeque::new(),
+                spill: None,
+                spill_read_pos: 0,
+                spill_write_pos: 0,
                 eof: false,
                 closed_by_reader: false,
             }),
@@ -341,15 +348,34 @@ impl StdinQueue {
         })
     }
 
+    /// Push stdin bytes without ever blocking the vsock rx thread, so `MSG_SIGNAL`
+    /// and `MSG_PIPE_CLOSED` frames are always processed promptly.
     fn push(&self, chunk: &[u8]) {
-        let mut g = self.buf.lock().unwrap();
-        while g.bytes.len() >= MAX_STDIN_BUFFER && !g.closed_by_reader {
-            g = self.cv.wait(g).unwrap();
+        if chunk.is_empty() {
+            return;
         }
+        let mut g = self.buf.lock().unwrap();
         if g.closed_by_reader {
             return;
         }
-        g.bytes.extend(chunk);
+        if g.spill.is_none() && g.bytes.len().saturating_add(chunk.len()) <= MAX_STDIN_BUFFER {
+            g.bytes.extend(chunk);
+        } else if g.spill_write_pos < MAX_STDIN_SPILL_BYTES {
+            let remaining = (MAX_STDIN_SPILL_BYTES - g.spill_write_pos) as usize;
+            let to_write = &chunk[..chunk.len().min(remaining)];
+            if g.spill.is_none() {
+                g.spill = tempfile::tempfile().ok();
+                g.spill_read_pos = 0;
+                g.spill_write_pos = 0;
+            }
+            let write_pos = g.spill_write_pos;
+            if let Some(ref mut file) = g.spill
+                && file.seek(SeekFrom::Start(write_pos)).is_ok()
+                && file.write_all(to_write).is_ok()
+            {
+                g.spill_write_pos = write_pos.saturating_add(to_write.len() as u64);
+            }
+        }
         self.cv.notify_all();
     }
 
@@ -362,6 +388,10 @@ impl StdinQueue {
     fn close_reader(&self) {
         let mut g = self.buf.lock().unwrap();
         g.closed_by_reader = true;
+        g.bytes.clear();
+        g.spill = None;
+        g.spill_read_pos = 0;
+        g.spill_write_pos = 0;
         self.cv.notify_all();
     }
 }
@@ -385,7 +415,26 @@ impl Read for StdinReader {
                 self.queue.cv.notify_all();
                 return Ok(n);
             }
-            if g.eof {
+            if g.spill_read_pos < g.spill_write_pos {
+                let read_pos = g.spill_read_pos;
+                let avail = (g.spill_write_pos - read_pos) as usize;
+                let want = out.len().min(avail);
+                if let Some(ref mut file) = g.spill {
+                    file.seek(SeekFrom::Start(read_pos))?;
+                    let n = file.read(&mut out[..want])?;
+                    g.spill_read_pos = read_pos.saturating_add(n as u64);
+                    if g.spill_read_pos >= g.spill_write_pos {
+                        g.spill = None;
+                        g.spill_read_pos = 0;
+                        g.spill_write_pos = 0;
+                    }
+                    if n > 0 {
+                        self.queue.cv.notify_all();
+                        return Ok(n);
+                    }
+                }
+            }
+            if g.eof || g.closed_by_reader {
                 return Ok(0);
             }
             g = self.queue.cv.wait(g).unwrap();
@@ -557,6 +606,7 @@ fn handle_connection(
                             15
                         };
                         rx_cancel.trigger(sig);
+                        rx_queue.close_reader();
                         rx_queue.mark_eof();
                     }
                     Ok(_) => {}
@@ -564,6 +614,7 @@ fn handle_connection(
                         if !rx_done.load(Ordering::Acquire) {
                             rx_cancel.trigger(CANCEL_DISCONNECTED);
                         }
+                        rx_queue.close_reader();
                         rx_queue.mark_eof();
                         break;
                     }
@@ -638,4 +689,27 @@ fn send_error_and_exit(stream: &VsockStream, msg: &str, code: i32) -> io::Result
     stream.shutdown_write();
     stream.close();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stdin_queue_spills_without_blocking_and_preserves_order() {
+        let q = StdinQueue::new();
+        let chunk_a = vec![b'A'; MAX_STDIN_BUFFER];
+        let chunk_b = vec![b'B'; 64 * 1024];
+        q.push(&chunk_a);
+        // Must not block even when exceeding MAX_STDIN_BUFFER.
+        q.push(&chunk_b);
+        q.mark_eof();
+
+        let mut reader = StdinReader { queue: q };
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).unwrap();
+        assert_eq!(got.len(), MAX_STDIN_BUFFER + 64 * 1024);
+        assert!(got[..MAX_STDIN_BUFFER].iter().all(|&b| b == b'A'));
+        assert!(got[MAX_STDIN_BUFFER..].iter().all(|&b| b == b'B'));
+    }
 }
