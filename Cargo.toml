@@ -4,10 +4,22 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Hybrid Linux shell for AI agents on unkernel-rs — real Linux pipes, :cow workspaces, fast snapshot undo/fork, and host-bridged commands with zero guest secrets"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 repository = "https://github.com/conao3/rust-cloaksh"
+readme = "README.md"
 keywords = ["linux", "sandbox", "ai-agent", "unkernel", "mcp"]
 categories = ["virtualization", "command-line-utilities", "development-tools"]
+include = [
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+    "src/**/*",
+    "guest/cloak-bridge.c",
+    "guest/cloak-bridge.aarch64",
+    "guest/Makefile",
+    "examples/**/*",
+    "tests/**/*",
+]
 
 [lib]
 name = "cloaksh"
@@ -21,10 +33,8 @@ path = "src/main.rs"
 clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-unkernel-rs = "0.11.3"
-
-[dev-dependencies]
 tempfile = "3"
+unkernel-rs = "0.11.3"
 
 [profile.release]
 strip = "symbols"
