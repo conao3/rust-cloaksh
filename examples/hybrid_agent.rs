@@ -12,7 +12,6 @@ fn main() -> cloaksh::Result<()> {
     std::fs::write(dir.path().join("important.txt"), "production config v1\n")?;
 
     let cfg = CloakConfig::default()
-        .with_offline(true)
         .with_cow_mount(dir.path(), "/work")
         .with_snapshot_mode(SnapshotMode::FullRam)
         .with_program(sample_gh_program(

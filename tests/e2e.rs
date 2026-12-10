@@ -27,7 +27,6 @@ fn e2e_pipe_composition_secrets_policy_and_cow_lifecycle() {
 
     let t_boot = Instant::now();
     let cfg = CloakConfig::default()
-        .with_offline(true)
         .with_cow_mount(host_dir.path(), "/work")
         .with_snapshot_mode(SnapshotMode::WorkspaceFast)
         .with_program(sample_gh_program(HOST_SECRET).expect("sample_gh"))
@@ -181,7 +180,6 @@ fn e2e_undo_fast_workspace_and_full_ram_and_fork_benchmarks() {
 
     // --- Part A: WorkspaceFast mode (in-place :cow snapshot + undo) ---
     let cfg_fast = CloakConfig::default()
-        .with_offline(true)
         .with_cow_mount(host_dir.path(), "/work")
         .with_snapshot_mode(SnapshotMode::WorkspaceFast)
         .with_program(sample_gh_program(HOST_SECRET).unwrap());
@@ -237,7 +235,6 @@ fn e2e_undo_fast_workspace_and_full_ram_and_fork_benchmarks() {
 
     // --- Part B: FullRam mode (RamSnapshot + kw_resume + :cow replay + fork) ---
     let cfg_ram = CloakConfig::default()
-        .with_offline(true)
         .with_cow_mount(host_dir.path(), "/work")
         .with_snapshot_mode(SnapshotMode::FullRam)
         .with_program(sample_gh_program(HOST_SECRET).unwrap());
@@ -313,7 +310,6 @@ fn e2e_mcp_server_stdio_roundtrip() {
     std::fs::write(host_dir.path().join("app.txt"), "v1\n").unwrap();
 
     let cfg = CloakConfig::default()
-        .with_offline(true)
         .with_cow_mount(host_dir.path(), "/work")
         .with_snapshot_mode(SnapshotMode::WorkspaceFast)
         .with_program(sample_gh_program(HOST_SECRET).unwrap())
@@ -382,7 +378,6 @@ fn bench_native_host_rg_vs_guest_emulated_grep_and_clean_undo() {
     std::fs::write(host_dir.path().join("corpus.log"), &big).expect("write 5MB corpus");
 
     let cfg = CloakConfig::default()
-        .with_offline(true)
         .with_cow_mount(host_dir.path(), "/work")
         .with_snapshot_mode(SnapshotMode::WorkspaceFast)
         .with_program(native_rg_program().unwrap());
@@ -435,7 +430,6 @@ fn e2e_cow_aware_native_rg() {
     .unwrap();
 
     let cfg = CloakConfig::default()
-        .with_offline(true)
         .with_cow_mount(host_dir.path(), "/work")
         .with_snapshot_mode(SnapshotMode::Manual)
         .with_program(native_rg_program().unwrap());
@@ -544,7 +538,6 @@ esac
         .with_description("Wrapped real host CLI with host-only MYCLI_SECRET");
 
     let cfg = CloakConfig::default()
-        .with_offline(true)
         .with_snapshot_mode(SnapshotMode::Manual)
         .with_program(host_command_program("mycli", spec).unwrap());
 
@@ -649,7 +642,6 @@ for line in sys.stdin:
     std::fs::create_dir_all(&work_dir).unwrap();
 
     let cfg = CloakConfig::default()
-        .with_offline(true)
         .with_cow_mount(&work_dir, "/work")
         .with_snapshot_mode(SnapshotMode::Manual);
 
