@@ -1,0 +1,643 @@
+//! Core [`CloakShell`] API: boots an `unkernel-rs` micro-VM, installs the `cloak-bridge`
+//! guest stub, exposes host Rust closures as `/usr/bin/<cmd>`, records per-command
+//! snapshots for `undo(n)` / `fork()`, and manages `:cow` workspace diffs/commits.
+
+use crate::bridge::{
+    GUEST_BRIDGE_PATH, HostContext, ProgramRegistry, RegisteredProgram, CLOAK_BRIDGE_BINARY,
+    VsockBridgeServer, WorkspaceMapping,
+};
+use crate::error::{Result, CloakError};
+use crate::snapshot::{
+    RestoreReport, SnapshotHistory, SnapshotMode, SnapshotSummary, CloakSnapshot, capture_snapshot,
+    replay_cow_workspace,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+use unkernel_rs::{ExecOptions, ExecResult, MountSpec, Vm, VmConfig, WorkspaceDiff};
+
+/// Configuration for booting a [`CloakShell`] session.
+#[derive(Clone)]
+pub struct CloakConfig {
+    /// Underlying `unkernel-rs` VM configuration (air-gapped by default).
+    pub vm: VmConfig,
+    /// Snapshot strategy used before each `exec()` call.
+    pub snapshot_mode: SnapshotMode,
+    /// Maximum number of pre-command snapshots kept in memory for `undo(n)`.
+    pub max_history: usize,
+    /// Default working directory for `exec()` commands (e.g. `Some("/work")`).
+    pub default_cwd: Option<String>,
+    /// Host programs pre-registered before boot (installed in one batched step).
+    pub programs: Vec<RegisteredProgram>,
+}
+
+impl Default for CloakConfig {
+    fn default() -> Self {
+        let mut vm = VmConfig::default();
+        vm.offline = false;
+        vm.memory_mib = 128;
+        vm.cpus = 1;
+        Self {
+            vm,
+            snapshot_mode: SnapshotMode::FullRam,
+            max_history: 32,
+            default_cwd: None,
+            programs: Vec::new(),
+        }
+    }
+}
+
+impl CloakConfig {
+    /// Mount a host directory into the guest in Copy-on-Write (`:cow`) draft mode.
+    pub fn with_cow_mount(
+        mut self,
+        host_path: impl Into<PathBuf>,
+        guest_path: impl Into<String>,
+    ) -> Self {
+        let guest_path = guest_path.into();
+        if self.default_cwd.is_none() {
+            self.default_cwd = Some(guest_path.clone());
+        }
+        self.vm.mounts.push(MountSpec {
+            host_path: host_path.into(),
+            guest_path,
+            read_only: false,
+            copy_on_write: true,
+        });
+        self
+    }
+
+    /// Mount a host directory parsed from `"host:guest[:ro|:rw|:cow]"`.
+    pub fn with_mount_spec(mut self, spec: &str) -> Result<Self> {
+        let parsed = MountSpec::parse(spec).map_err(|e| CloakError::InvalidMount(e.to_string()))?;
+        if self.default_cwd.is_none() {
+            self.default_cwd = Some(parsed.guest_path.clone());
+        }
+        self.vm.mounts.push(parsed);
+        Ok(self)
+    }
+
+    /// Set the automatic per-command snapshot mode.
+    pub fn with_snapshot_mode(mut self, mode: SnapshotMode) -> Self {
+        self.snapshot_mode = mode;
+        self
+    }
+
+    /// Pre-register a host program before VM boot.
+    pub fn with_program(mut self, program: RegisteredProgram) -> Self {
+        self.programs.push(program);
+        self
+    }
+
+    /// Use cached artifacts only (no network downloads during VM boot).
+    pub fn with_offline(mut self, offline: bool) -> Self {
+        self.vm.offline = offline;
+        self
+    }
+
+    /// Enable Linux Landlock self-sandboxing on the VM worker threads.
+    pub fn with_sandbox(mut self, sandbox: bool) -> Self {
+        self.vm.sandbox = sandbox;
+        self
+    }
+}
+
+/// Result of executing a command inside [`CloakShell`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_bytes: Vec<u8>,
+    pub stderr_bytes: Vec<u8>,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub pid: u32,
+    pub duration_ms: f64,
+    pub snapshot_id: Option<u64>,
+    pub snapshot_ms: Option<f64>,
+}
+
+impl ExecOutput {
+    pub fn success(&self) -> bool {
+        self.exit_code == Some(0) && self.signal.is_none()
+    }
+}
+
+/// Hybrid Linux shell running inside an `unkernel-rs` micro-VM with host-bridged
+/// commands, per-command snapshots, `undo(n)` / `fork()`, and `:cow` workspaces.
+pub struct CloakShell {
+    config: CloakConfig,
+    vm: Option<Vm>,
+    bridge: Option<VsockBridgeServer>,
+    registry: ProgramRegistry,
+    workspaces: Arc<RwLock<Vec<WorkspaceMapping>>>,
+    history: SnapshotHistory,
+    named_snapshots: BTreeMap<String, CloakSnapshot>,
+}
+
+impl CloakShell {
+    /// Boot a new `CloakShell` micro-VM, install `cloak-bridge`, and wire any pre-registered programs.
+    pub fn boot(config: CloakConfig) -> Result<Self> {
+        let workspaces: Vec<WorkspaceMapping> = config
+            .vm
+            .mounts
+            .iter()
+            .map(|m| WorkspaceMapping {
+                guest_path: m.guest_path.clone(),
+                host_path: m.host_path.clone(),
+                copy_on_write: m.copy_on_write,
+            })
+            .collect();
+
+        // Boot with mounts detached from `VmConfig.mounts` (unless Landlock sandbox needs
+        // pre-granted mount paths) and mount them dynamically via `vm.mount_cow` / `vm.mount`.
+        // This allows `RamSnapshot::restore` (`kw_resume`) to succeed cleanly without failing
+        // on stale 9P mounts, after which we lazily unmount and re-attach live 9P mounts.
+        let mut boot_vm_cfg = config.vm.clone();
+        let deferred_mounts = if !boot_vm_cfg.sandbox && !boot_vm_cfg.require_sandbox {
+            std::mem::take(&mut boot_vm_cfg.mounts)
+        } else {
+            Vec::new()
+        };
+
+        let vm = Vm::boot(boot_vm_cfg)
+            .map_err(|e| CloakError::Vm(format!("Vm::boot failed: {e}")))?;
+
+        for m in &deferred_mounts {
+            if m.copy_on_write {
+                vm.mount_cow(&m.host_path, &m.guest_path)
+                    .map_err(|e| CloakError::Vm(format!("mount_cow({}): {e}", m.guest_path)))?;
+            } else {
+                vm.mount(&m.host_path, &m.guest_path, m.read_only)
+                    .map_err(|e| CloakError::Vm(format!("mount({}): {e}", m.guest_path)))?;
+            }
+        }
+
+        let registry = ProgramRegistry::new();
+        for prog in &config.programs {
+            registry.insert(prog.clone());
+        }
+
+        let workspaces_arc = Arc::new(RwLock::new(workspaces));
+        let bridge = VsockBridgeServer::start(&vm, registry.clone(), Arc::clone(&workspaces_arc))?;
+
+        install_guest_bridge(&vm)?;
+        let initial_progs = registry.list();
+        if !initial_progs.is_empty() {
+            install_program_stubs(&vm, &initial_progs)?;
+        }
+
+        let history = SnapshotHistory::new(config.max_history);
+        Ok(Self {
+            config,
+            vm: Some(vm),
+            bridge: Some(bridge),
+            registry,
+            workspaces: workspaces_arc,
+            history,
+            named_snapshots: BTreeMap::new(),
+        })
+    }
+
+    fn vm(&self) -> Result<&Vm> {
+        self.vm
+            .as_ref()
+            .ok_or_else(|| CloakError::Vm("VM has been shut down".into()))
+    }
+
+    /// Register a host Rust closure as a guest command (defaulting to `/usr/bin/<name>`).
+    ///
+    /// Host secrets captured by `handler` remain strictly in host memory and never enter
+    /// the guest VM.
+    pub fn register_program<F>(&mut self, name: impl Into<String>, handler: F) -> Result<()>
+    where
+        F: Fn(&mut HostContext<'_>) -> i32 + Send + Sync + 'static,
+    {
+        let prog = RegisteredProgram::new(name, handler)?;
+        self.register_compiled_program(prog)
+    }
+
+    /// Register a pre-built [`RegisteredProgram`] (e.g. from [`crate::policy`]).
+    pub fn register_compiled_program(&mut self, prog: RegisteredProgram) -> Result<()> {
+        install_program_stubs(self.vm()?, std::slice::from_ref(&prog))?;
+        self.registry.insert(prog);
+        Ok(())
+    }
+
+    /// List all currently registered host programs.
+    pub fn registered_programs(&self) -> Vec<RegisteredProgram> {
+        self.registry.list()
+    }
+
+    /// Execute a shell command string (`sh -c <cmd>`) inside the guest Linux VM.
+    ///
+    /// Automatically captures a pre-command snapshot according to `config.snapshot_mode`
+    /// so [`Self::undo`] can revert this command.
+    pub fn exec(&mut self, command: &str) -> Result<ExecOutput> {
+        let mut opts = ExecOptions::shell(command);
+        if let Some(cwd) = &self.config.default_cwd {
+            opts.cwd = Some(cwd.clone());
+        }
+        self.exec_with_options(&opts, Some(command.to_string()))
+    }
+
+    /// Execute a command with full `unkernel_rs::ExecOptions` control.
+    pub fn exec_with_options(
+        &mut self,
+        opts: &ExecOptions,
+        command_label: Option<String>,
+    ) -> Result<ExecOutput> {
+        let (snapshot_id, snapshot_ms) = match self.config.snapshot_mode {
+            SnapshotMode::Manual => (None, None),
+            SnapshotMode::WorkspaceFast => {
+                let id = self.history.alloc_id();
+                let ws = self.workspaces.read().unwrap().clone();
+                let snap = capture_snapshot(
+                    self.vm()?,
+                    &ws,
+                    id,
+                    None,
+                    command_label.clone(),
+                    SnapshotMode::WorkspaceFast,
+                    false,
+                    self.registry.version(),
+                )?;
+                let ms = snap.capture_duration.as_secs_f64() * 1000.0;
+                self.history.push(snap);
+                (Some(id), Some(ms))
+            }
+            SnapshotMode::FullRam => {
+                let id = self.history.alloc_id();
+                let ws = self.workspaces.read().unwrap().clone();
+                let snap = capture_snapshot(
+                    self.vm()?,
+                    &ws,
+                    id,
+                    None,
+                    command_label.clone(),
+                    SnapshotMode::FullRam,
+                    true,
+                    self.registry.version(),
+                )?;
+                let ms = snap.capture_duration.as_secs_f64() * 1000.0;
+                self.history.push(snap);
+                (Some(id), Some(ms))
+            }
+        };
+
+        let t0 = Instant::now();
+        let res: ExecResult = self
+            .vm()?
+            .exec(opts)
+            .map_err(|e| CloakError::Vm(format!("exec failed: {e}")))?;
+        let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        Ok(ExecOutput {
+            stdout: res.stdout_lossy(),
+            stderr: res.stderr_lossy(),
+            stdout_bytes: res.stdout,
+            stderr_bytes: res.stderr,
+            exit_code: res.exit_code,
+            signal: res.signal,
+            pid: res.pid,
+            duration_ms,
+            snapshot_id,
+            snapshot_ms,
+        })
+    }
+
+    /// Capture an explicit full snapshot (guest RAM + `:cow` workspaces).
+    pub fn snapshot(&mut self, label: Option<&str>) -> Result<CloakSnapshot> {
+        let id = self.history.alloc_id();
+        let ws = self.workspaces.read().unwrap().clone();
+        let snap = capture_snapshot(
+            self.vm()?,
+            &ws,
+            id,
+            label.map(ToString::to_string),
+            None,
+            SnapshotMode::FullRam,
+            true,
+            self.registry.version(),
+        )?;
+        if let Some(name) = label {
+            self.named_snapshots.insert(name.to_string(), snap.clone());
+        }
+        Ok(snap)
+    }
+
+    /// Retrieve a previously saved named snapshot.
+    pub fn get_named_snapshot(&self, label: &str) -> Option<&CloakSnapshot> {
+        self.named_snapshots.get(label)
+    }
+
+    /// Undo the last command (equivalent to `undo_steps(1)`).
+    pub fn undo(&mut self) -> Result<RestoreReport> {
+        self.undo_steps(1)
+    }
+
+    /// Undo the last `steps` commands by restoring the snapshot captured before the target command.
+    pub fn undo_steps(&mut self, steps: usize) -> Result<RestoreReport> {
+        let target = self.history.pop_steps(steps)?;
+        self.restore_snapshot(&target)
+    }
+
+    /// Restore this shell to a specific [`CloakSnapshot`].
+    pub fn restore_snapshot(&mut self, snap: &CloakSnapshot) -> Result<RestoreReport> {
+        let t0 = Instant::now();
+        let mut total_entries = 0usize;
+        let mut total_deletions = 0usize;
+
+        if let Some(ram) = &snap.ram {
+            // Resume new VM from live RAM checkpoint FIRST, then retire old VM asynchronously
+            // so teardown latency never blocks the undo() critical path.
+            let restored_vm = restore_vm_from_ram(ram)?;
+            let mounts_snapshot = self.config.vm.mounts.clone();
+            reattach_mounts_after_ram_restore(&restored_vm, &mounts_snapshot)?;
+            let new_bridge = VsockBridgeServer::start(
+                &restored_vm,
+                self.registry.clone(),
+                Arc::clone(&self.workspaces),
+            )?;
+            // Replay any non-empty :cow workspace edits that existed at snapshot time.
+            for ws in &snap.workspaces {
+                if !ws.is_empty() {
+                    let (e, d) = replay_cow_workspace(&restored_vm, ws)?;
+                    total_entries += e;
+                    total_deletions += d;
+                }
+            }
+            // Only reinstall stubs if host programs were registered after the snapshot.
+            if self.registry.version() != snap.registry_version {
+                let progs = self.registry.list();
+                if !progs.is_empty() {
+                    install_program_stubs(&restored_vm, &progs)?;
+                }
+            }
+            let old_bridge = self.bridge.replace(new_bridge);
+            let old_vm = self.vm.replace(restored_vm);
+            std::thread::Builder::new()
+                .name("cloaksh-vm-reap".into())
+                .spawn(move || {
+                    if let Some(mut b) = old_bridge {
+                        b.shutdown();
+                    }
+                    if let Some(v) = old_vm {
+                        v.shutdown();
+                    }
+                })
+                .ok();
+            Ok(RestoreReport {
+                snapshot_id: snap.id,
+                label: snap.label.clone(),
+                mode: snap.mode,
+                restore_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                ram_restored: true,
+                cow_replayed_entries: total_entries,
+                cow_replayed_deletions: total_deletions,
+            })
+        } else {
+            // Fast in-place :cow workspace rollback (no VM restart!).
+            let vm = self.vm()?;
+            for ws in &snap.workspaces {
+                vm.discard_workspace(&ws.guest_path).map_err(|e| {
+                    CloakError::Vm(format!("discard_workspace({}): {e}", ws.guest_path))
+                })?;
+                if !ws.is_empty() {
+                    let (e, d) = replay_cow_workspace(vm, ws)?;
+                    total_entries += e;
+                    total_deletions += d;
+                }
+            }
+            Ok(RestoreReport {
+                snapshot_id: snap.id,
+                label: snap.label.clone(),
+                mode: snap.mode,
+                restore_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                ram_restored: false,
+                cow_replayed_entries: total_entries,
+                cow_replayed_deletions: total_deletions,
+            })
+        }
+    }
+
+    /// Fork an independent child [`CloakShell`] branching from the current state.
+    pub fn fork(&mut self) -> Result<CloakShell> {
+        let snap = self.snapshot(None)?;
+        self.fork_from_snapshot(&snap)
+    }
+
+    /// Fork an independent child [`CloakShell`] starting from an existing [`CloakSnapshot`].
+    pub fn fork_from_snapshot(&self, snap: &CloakSnapshot) -> Result<CloakShell> {
+        let child_vm = if let Some(ram) = &snap.ram {
+            let vm = restore_vm_from_ram(ram)?;
+            reattach_mounts_after_ram_restore(&vm, &self.config.vm.mounts)?;
+            vm
+        } else if let Some(vm_snap) = &snap.vm_snapshot {
+            vm_snap
+                .boot_branch(None, None)
+                .map_err(|e| CloakError::Vm(format!("boot_branch failed: {e}")))?
+        } else {
+            return Err(CloakError::Vm(
+                "snapshot contains neither RAM checkpoint nor VmSnapshot".into(),
+            ));
+        };
+        let child_registry = self.registry.snapshot_clone();
+        let child_workspaces = Arc::new(RwLock::new(self.workspaces.read().unwrap().clone()));
+        let child_bridge =
+            VsockBridgeServer::start(&child_vm, child_registry.clone(), Arc::clone(&child_workspaces))?;
+
+        // If booted from Tier-A VmSnapshot (no RAM restore), install bridge + stubs.
+        if snap.ram.is_none() {
+            install_guest_bridge(&child_vm)?;
+            let progs = child_registry.list();
+            if !progs.is_empty() {
+                install_program_stubs(&child_vm, &progs)?;
+            }
+        } else {
+            for ws in &snap.workspaces {
+                if !ws.is_empty() {
+                    let _ = replay_cow_workspace(&child_vm, ws)?;
+                }
+            }
+        }
+
+        Ok(CloakShell {
+            config: self.config.clone(),
+            vm: Some(child_vm),
+            bridge: Some(child_bridge),
+            registry: child_registry,
+            workspaces: child_workspaces,
+            history: self.history.clone_history(),
+            named_snapshots: self.named_snapshots.clone(),
+        })
+    }
+
+    /// Return summaries of all snapshots currently in the undo stack.
+    pub fn history(&self) -> Vec<SnapshotSummary> {
+        self.history.summaries()
+    }
+
+    /// Inspect pending created/modified/deleted files in a `:cow` workspace mount.
+    pub fn workspace_diff(&self, guest_path: &str) -> Result<WorkspaceDiff> {
+        self.vm()?
+            .workspace_diff(guest_path)
+            .map_err(|e| CloakError::Vm(format!("workspace_diff({guest_path}): {e}")))
+    }
+
+    /// Inspect pending diffs for all `:cow` workspace mounts.
+    pub fn diff_all_workspaces(&self) -> Result<Vec<WorkspaceDiff>> {
+        Ok(self.vm()?.diff_all_workspaces())
+    }
+
+    /// Read the staged (or underlying host) bytes of `rel_path` in a `:cow` mount.
+    pub fn read_workspace_file(&self, guest_path: &str, rel_path: &str) -> Result<Option<Vec<u8>>> {
+        self.vm()?
+            .read_workspace_file(guest_path, rel_path)
+            .map_err(|e| CloakError::Vm(format!("read_workspace_file({rel_path}): {e}")))
+    }
+
+    /// Commit staged `:cow` edits for `guest_path` back to the real host directory.
+    pub fn commit_workspace(&self, guest_path: &str) -> Result<WorkspaceDiff> {
+        self.vm()?
+            .commit_workspace(guest_path)
+            .map_err(|e| CloakError::Vm(format!("commit_workspace({guest_path}): {e}")))
+    }
+
+    /// Discard all staged `:cow` edits for `guest_path`, reverting to the unmodified host directory.
+    pub fn discard_workspace(&self, guest_path: &str) -> Result<()> {
+        self.vm()?
+            .discard_workspace(guest_path)
+            .map_err(|e| CloakError::Vm(format!("discard_workspace({guest_path}): {e}")))
+    }
+
+    /// Dynamically mount an additional host directory in `:cow` mode.
+    pub fn mount_cow(&self, host_path: &Path, guest_path: &str) -> Result<()> {
+        self.vm()?
+            .mount_cow(host_path, guest_path)
+            .map_err(|e| CloakError::Vm(format!("mount_cow({guest_path}): {e}")))?;
+        self.workspaces.write().unwrap().push(WorkspaceMapping {
+            guest_path: guest_path.to_string(),
+            host_path: host_path.to_path_buf(),
+            copy_on_write: true,
+        });
+        Ok(())
+    }
+
+    /// Access the underlying `unkernel_rs::Vm` for advanced inspection (timings, VMI, etc.).
+    pub fn inner_vm(&self) -> Result<&Vm> {
+        self.vm()
+    }
+
+    /// Cleanly shut down the vsock bridge and underlying VM.
+    pub fn shutdown(&mut self) {
+        if let Some(mut b) = self.bridge.take() {
+            b.shutdown();
+        }
+        if let Some(vm) = self.vm.take() {
+            vm.shutdown();
+        }
+    }
+}
+
+impl Drop for CloakShell {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn restore_vm_from_ram(ram: &unkernel_rs::RamSnapshot) -> Result<Vm> {
+    ram.restore(None, None)
+        .map_err(|e| CloakError::Vm(format!("ram_snapshot restore failed: {e}")))
+}
+
+fn reattach_mounts_after_ram_restore(vm: &Vm, mounts: &[MountSpec]) -> Result<()> {
+    if mounts.is_empty() {
+        return Ok(());
+    }
+    // Detach stale pre-snapshot 9P mount points lazily so fresh 9P mounts bind cleanly.
+    let mut args = vec![
+        "-c".to_string(),
+        r#"for m in "$@"; do umount -l "$m" 2>/dev/null || true; done"#.to_string(),
+        "_".to_string(),
+    ];
+    for m in mounts {
+        args.push(m.guest_path.clone());
+    }
+    let mut opts = ExecOptions::new("sh", args);
+    opts.user = Some("root".to_string());
+    opts.timeout_ms = Some(5_000);
+    let _ = vm.exec(&opts);
+
+    for m in mounts {
+        if m.copy_on_write {
+            vm.mount_cow(&m.host_path, &m.guest_path)
+                .map_err(|e| CloakError::Vm(format!("re-mount_cow({}): {e}", m.guest_path)))?;
+        } else {
+            vm.mount(&m.host_path, &m.guest_path, m.read_only)
+                .map_err(|e| CloakError::Vm(format!("re-mount({}): {e}", m.guest_path)))?;
+        }
+    }
+    Ok(())
+}
+
+fn install_guest_bridge(vm: &Vm) -> Result<()> {
+    let script = format!(
+        "mkdir -p \"$(dirname '{GUEST_BRIDGE_PATH}')\" && rm -f '{GUEST_BRIDGE_PATH}' && cat > '{GUEST_BRIDGE_PATH}' && chmod 755 '{GUEST_BRIDGE_PATH}'"
+    );
+    let mut opts = ExecOptions::shell(script);
+    opts.user = Some("root".to_string());
+    opts.stdin = Some(CLOAK_BRIDGE_BINARY.to_vec());
+    opts.timeout_ms = Some(15_000);
+    let res = vm
+        .exec(&opts)
+        .map_err(|e| CloakError::Vm(format!("install cloak-bridge failed: {e}")))?;
+    if res.exit_code != Some(0) {
+        return Err(CloakError::Vm(format!(
+            "install cloak-bridge exited {:?}: {}",
+            res.exit_code,
+            res.stderr_lossy()
+        )));
+    }
+    Ok(())
+}
+
+fn install_program_stubs(vm: &Vm, programs: &[RegisteredProgram]) -> Result<()> {
+    if programs.is_empty() {
+        return Ok(());
+    }
+    // Batch all stub creations into one root shell invocation using safe positional args.
+    let mut script = String::from("set -e\n");
+    let mut args = vec!["-c".to_string()];
+    // Placeholder for script at index 1; filled below.
+    args.push(String::new());
+    args.push("_".to_string());
+
+    for (idx, prog) in programs.iter().enumerate() {
+        let p_arg = idx * 2 + 1;
+        let c_arg = idx * 2 + 2;
+        script.push_str(&format!(
+            "mkdir -p \"$(dirname \"${{{p_arg}}}\")\" && rm -f \"${{{p_arg}}}\" && printf '%s' \"${{{c_arg}}}\" > \"${{{p_arg}}}\" && chmod 755 \"${{{p_arg}}}\"\n"
+        ));
+        args.push(prog.guest_path.clone());
+        args.push(prog.stub_contents());
+    }
+    args[1] = script;
+
+    let mut opts = ExecOptions::new("sh", args);
+    opts.user = Some("root".to_string());
+    opts.timeout_ms = Some(10_000);
+    let res = vm
+        .exec(&opts)
+        .map_err(|e| CloakError::Vm(format!("install program stubs failed: {e}")))?;
+    if res.exit_code != Some(0) {
+        return Err(CloakError::Vm(format!(
+            "install program stubs exited {:?}: {}",
+            res.exit_code,
+            res.stderr_lossy()
+        )));
+    }
+    Ok(())
+}
