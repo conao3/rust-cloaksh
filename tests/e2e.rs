@@ -824,3 +824,143 @@ fn e2e_undo_preserves_exec_mode_and_symlinks() {
 
     sh.shutdown();
 }
+
+#[test]
+fn e2e_external_mcp_bridge_cancel_pagination_and_schema() {
+    let dir = tempfile::tempdir().expect("tempdir for mcp bridge edge-case test");
+    let server_py = dir.path().join("edge_mcp_server.py");
+    std::fs::write(
+        &server_py,
+        r#"import sys, json, threading
+
+lock = threading.Lock()
+server_req_error_code = None
+
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    # Record response to our server-initiated request id=999
+    if msg.get("id") == 999 and "error" in msg:
+        server_req_error_code = msg["error"].get("code")
+        continue
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "edge-mcp", "version": "0.1.0"},
+        }})
+    elif method == "tools/list":
+        cursor = params.get("cursor")
+        if cursor is None:
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "tools": [{
+                    "name": "echo_id",
+                    "description": "Echo string id",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"id": {"type": "string"}},
+                    },
+                }],
+                "nextCursor": "page2",
+            }})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "tools": [
+                    {
+                        "name": "hang",
+                        "description": "Never replies until cancelled",
+                        "inputSchema": {"type": "object", "properties": {}},
+                    },
+                    {
+                        "name": "probe_server_req",
+                        "description": "Triggers a server->client request and checks -32601",
+                        "inputSchema": {"type": "object", "properties": {}},
+                    },
+                ],
+            }})
+    elif method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if name == "echo_id":
+            val = args.get("id")
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "content": [{"type": "text", "text": f"{type(val).__name__}:{val}"}],
+            }})
+        elif name == "hang":
+            # Intentionally never reply to test guest `timeout 1` cancellation.
+            pass
+        elif name == "probe_server_req":
+            # Send a server-initiated request and wait for the client's -32601 reply.
+            send({"jsonrpc": "2.0", "id": 999, "method": "roots/list", "params": {}})
+            for reply_line in sys.stdin:
+                reply_line = reply_line.strip()
+                if not reply_line:
+                    continue
+                reply_msg = json.loads(reply_line)
+                if reply_msg.get("id") == 999 and "error" in reply_msg:
+                    code = reply_msg["error"].get("code")
+                    send({"jsonrpc": "2.0", "id": mid, "result": {
+                        "content": [{"type": "text", "text": f"code:{code}"}],
+                    }})
+                    break
+"#,
+    )
+    .unwrap();
+
+    let cfg = CloakConfig::default().with_snapshot_mode(SnapshotMode::Manual);
+    let mut sh = CloakShell::boot(cfg).expect("boot shell for MCP edge-case test");
+
+    let mcp_cfg =
+        McpBridgeConfig::new("python3", [server_py.to_string_lossy().as_ref()]).with_prefix("mcp-");
+    let bridged = sh
+        .register_mcp_server(&mcp_cfg)
+        .expect("register paginated MCP server");
+    let names: Vec<&str> = bridged.iter().map(|t| t.command_name.as_str()).collect();
+    assert!(names.contains(&"mcp-echo_id"), "names={names:?}");
+    assert!(
+        names.contains(&"mcp-hang"),
+        "page 2 tool missing: {names:?}"
+    );
+    assert!(
+        names.contains(&"mcp-probe_server_req"),
+        "page 2 tool missing: {names:?}"
+    );
+
+    // 1. String-typed schema property must not coerce "007" to integer 7.
+    let echo = sh
+        .exec("mcp-echo_id --id 007")
+        .expect("exec mcp-echo_id --id 007");
+    assert_eq!(echo.exit_code, Some(0), "stderr={}", echo.stderr);
+    assert_eq!(echo.stdout.trim(), "str:007");
+
+    // 2. Hung MCP tool cancelled by guest `timeout 1` must finish well under 5s.
+    let t0 = Instant::now();
+    let hung = sh
+        .exec("timeout 1 mcp-hang")
+        .expect("exec timeout 1 mcp-hang");
+    let elapsed = t0.elapsed();
+    assert_ne!(hung.exit_code, Some(0));
+    assert!(
+        elapsed.as_secs_f64() < 5.0,
+        "hung MCP tool was not cancelled promptly: elapsed={elapsed:?}"
+    );
+
+    // 3. Transport remains usable after cancellation and replies -32601 to server requests.
+    let probe = sh
+        .exec("mcp-probe_server_req")
+        .expect("exec mcp-probe_server_req");
+    assert_eq!(probe.exit_code, Some(0), "stderr={}", probe.stderr);
+    assert_eq!(probe.stdout.trim(), "code:-32601");
+
+    sh.shutdown();
+}
