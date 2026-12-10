@@ -614,7 +614,38 @@ esac
         "expected SIGTERM cancellation in ~1s, took {elapsed_ms:.1}ms"
     );
 
-    eprintln!("[e2e_host_cmd_signal] timeout 1s cancelled host sleep(30) in {elapsed_ms:.1}ms");
+    // 5. Stdin back-pressure must not block signal propagation (both `yes` and high-volume `dd`).
+    let t_bp = Instant::now();
+    let bp_out = sh.exec("yes | timeout 1 mycli slow").unwrap();
+    let bp_ms = t_bp.elapsed().as_secs_f64() * 1000.0;
+    assert_ne!(bp_out.exit_code, Some(0));
+    assert!(
+        !bp_out.stdout.contains("should_not_finish"),
+        "slow host command under stdin back-pressure was not cancelled!"
+    );
+    assert!(
+        bp_ms < 5_000.0,
+        "expected SIGTERM cancellation under stdin back-pressure in ~1s, took {bp_ms:.1}ms"
+    );
+
+    let t_dd = Instant::now();
+    let dd_out = sh
+        .exec("dd if=/dev/zero bs=65536 count=64 2>/dev/null | timeout 1 mycli slow")
+        .unwrap();
+    let dd_ms = t_dd.elapsed().as_secs_f64() * 1000.0;
+    assert_ne!(dd_out.exit_code, Some(0));
+    assert!(
+        !dd_out.stdout.contains("should_not_finish"),
+        "slow host command under high-volume stdin back-pressure was not cancelled!"
+    );
+    assert!(
+        dd_ms < 5_000.0,
+        "expected SIGTERM cancellation under dd stdin back-pressure in ~1s, took {dd_ms:.1}ms"
+    );
+
+    eprintln!(
+        "[e2e_host_cmd_signal] timeout 1s cancelled host sleep(30) in {elapsed_ms:.1}ms (yes={bp_ms:.1}ms, dd={dd_ms:.1}ms)"
+    );
     sh.shutdown();
 }
 

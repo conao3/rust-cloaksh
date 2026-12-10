@@ -57,8 +57,10 @@ extern char **environ;
 #define MSG_EXIT        0x13
 
 static int g_sig_pipe[2] = {-1, -1};
+static volatile sig_atomic_t g_sig_received = 0;
 
 static void on_guest_signal(int sig) {
+    g_sig_received = (sig_atomic_t)sig;
     if (g_sig_pipe[1] >= 0) {
         uint8_t b = (uint8_t)(sig & 0xff);
         ssize_t ignored = write(g_sig_pipe[1], &b, 1);
@@ -140,6 +142,45 @@ static int read_exact(int fd, uint8_t *buf, size_t len) {
             return 1; /* EOF */
         }
         off += (size_t)n;
+    }
+    return 0;
+}
+
+static int write_all_interruptible(int fd, const uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) {
+                if (g_sig_received != 0) {
+                    return off == 0 ? -2 : -3;
+                }
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            errno = EIO;
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static int send_stdin_frame(int sock, const uint8_t *payload, uint32_t len) {
+    uint8_t hdr[5];
+    hdr[0] = MSG_STDIN_DATA;
+    put_u32_le(hdr + 1, len);
+    int rc = write_all_interruptible(sock, hdr, sizeof(hdr));
+    if (rc < 0) {
+        return rc;
+    }
+    if (len > 0) {
+        rc = write_all_interruptible(sock, payload, len);
+        if (rc < 0) {
+            return rc == -2 ? -3 : rc;
+        }
     }
     return 0;
 }
@@ -400,7 +441,17 @@ int main(int argc, char **argv) {
             } else {
                 ssize_t n = read(STDIN_FILENO, io_buf, CLOAK_IO_CHUNK);
                 if (n > 0) {
-                    if (send_frame(sock, MSG_STDIN_DATA, io_buf, (uint32_t)n) < 0) {
+                    int sres = send_stdin_frame(sock, io_buf, (uint32_t)n);
+                    if (sres == -2) {
+                        /* Signal arrived before frame header was written; let poll handle it. */
+                        continue;
+                    } else if (sres == -3) {
+                        /* Signal arrived mid-frame; disconnect so host cancels immediately. */
+                        uint32_t signo = g_sig_received > 0 ? (uint32_t)g_sig_received : 15u;
+                        free(io_buf);
+                        close(sock);
+                        return (int)((128u + signo) & 0xffu);
+                    } else if (sres < 0) {
                         /* Host may have already exited; let vsock reader pick up MSG_EXIT. */
                         stdin_eof = 1;
                     }
