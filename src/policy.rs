@@ -111,7 +111,7 @@ fn matches_prefix(args: &[String], prefix: &[String]) -> bool {
 
 /// Specification for wrapping a real host CLI executable with policy enforcement and
 /// host-only secret environment injection.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HostCommandSpec {
     /// Host binary name on `PATH` or absolute path (e.g. `"gh"`, `"/usr/bin/curl"`).
     pub binary: PathBuf,
@@ -127,6 +127,25 @@ pub struct HostCommandSpec {
     pub translate_cwd: bool,
     /// Optional human-readable description shown in `cloak_programs` / `:programs`.
     pub description: Option<String>,
+}
+
+impl std::fmt::Debug for HostCommandSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_env: BTreeMap<&str, &str> = self
+            .secret_env
+            .keys()
+            .map(|k| (k.as_str(), "<redacted>"))
+            .collect();
+        f.debug_struct("HostCommandSpec")
+            .field("binary", &self.binary)
+            .field("fixed_args", &self.fixed_args)
+            .field("policy", &self.policy)
+            .field("secret_env", &redacted_env)
+            .field("passthrough_env", &self.passthrough_env)
+            .field("translate_cwd", &self.translate_cwd)
+            .field("description", &self.description)
+            .finish()
+    }
 }
 
 impl HostCommandSpec {
@@ -893,5 +912,18 @@ mod tests {
         let (base_e, paths_e) = split_rg_args(&args_e);
         assert_eq!(base_e, vec!["-e", "foo"]);
         assert_eq!(paths_e, vec!["/work"]);
+    }
+
+    #[test]
+    fn host_command_spec_debug_redacts_secrets() {
+        let secret = "ghp_super_secret_token_value_12345";
+        let spec = HostCommandSpec::new("gh").with_secret_env("GH_TOKEN", secret);
+        let debug_str = format!("{spec:?}");
+        assert!(
+            !debug_str.contains(secret),
+            "Debug output leaked secret: {debug_str}"
+        );
+        assert!(debug_str.contains("GH_TOKEN"));
+        assert!(debug_str.contains("<redacted>"));
     }
 }
