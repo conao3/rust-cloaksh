@@ -29,8 +29,9 @@ pub enum SnapshotMode {
 /// Captured entry inside a `:cow` workspace overlay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CowEntrySnapshot {
-    File(Vec<u8>),
-    Dir,
+    File { data: Vec<u8>, mode: u32 },
+    Dir { mode: u32 },
+    Symlink { target: String },
 }
 
 /// Captured diff & file contents of a single `:cow` workspace mount.
@@ -50,8 +51,8 @@ impl CapturedCowWorkspace {
         self.entries
             .values()
             .map(|e| match e {
-                CowEntrySnapshot::File(b) => b.len(),
-                CowEntrySnapshot::Dir => 0,
+                CowEntrySnapshot::File { data, .. } => data.len(),
+                CowEntrySnapshot::Dir { .. } | CowEntrySnapshot::Symlink { .. } => 0,
             })
             .sum()
     }
@@ -137,16 +138,46 @@ pub fn capture_cow_workspaces(
             .workspace_diff(&ws.guest_path)
             .map_err(|e| CloakError::Vm(format!("workspace_diff({}): {e}", ws.guest_path)))?;
         let mut entries = BTreeMap::new();
-        for rel in diff.created.iter().chain(diff.modified.iter()) {
-            match vm
-                .read_workspace_file(&ws.guest_path, rel)
-                .map_err(|e| CloakError::Vm(format!("read_workspace_file({rel}): {e}")))?
-            {
-                Some(bytes) => {
-                    entries.insert(rel.clone(), CowEntrySnapshot::File(bytes));
-                }
-                None => {
-                    entries.insert(rel.clone(), CowEntrySnapshot::Dir);
+        let dirty_paths: Vec<String> = diff
+            .created
+            .iter()
+            .chain(diff.modified.iter())
+            .cloned()
+            .collect();
+        if !dirty_paths.is_empty() {
+            let meta = inspect_guest_entries(vm, &ws.guest_path, &dirty_paths)?;
+            for (rel, kind) in meta {
+                match kind {
+                    GuestEntryMeta::Symlink(target) => {
+                        entries.insert(rel, CowEntrySnapshot::Symlink { target });
+                    }
+                    GuestEntryMeta::Dir(mode) => {
+                        entries.insert(rel, CowEntrySnapshot::Dir { mode });
+                    }
+                    GuestEntryMeta::File(mode) => {
+                        match vm.read_workspace_file(&ws.guest_path, &rel).map_err(|e| {
+                            CloakError::Vm(format!("read_workspace_file({rel}): {e}"))
+                        })? {
+                            Some(data) => {
+                                entries.insert(rel, CowEntrySnapshot::File { data, mode });
+                            }
+                            None => {
+                                entries.insert(rel, CowEntrySnapshot::Dir { mode: 0o755 });
+                            }
+                        }
+                    }
+                    GuestEntryMeta::Unknown => {
+                        match vm.read_workspace_file(&ws.guest_path, &rel).map_err(|e| {
+                            CloakError::Vm(format!("read_workspace_file({rel}): {e}"))
+                        })? {
+                            Some(data) => {
+                                entries.insert(rel, CowEntrySnapshot::File { data, mode: 0o644 });
+                            }
+                            None => {
+                                entries.insert(rel, CowEntrySnapshot::Dir { mode: 0o755 });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -157,6 +188,84 @@ pub fn capture_cow_workspaces(
         });
     }
     Ok(captured)
+}
+
+enum GuestEntryMeta {
+    File(u32),
+    Dir(u32),
+    Symlink(String),
+    Unknown,
+}
+
+fn inspect_guest_entries(
+    vm: &Vm,
+    guest_root: &str,
+    rel_paths: &[String],
+) -> Result<Vec<(String, GuestEntryMeta)>> {
+    let script = r#"
+cd "$1" || exit 1
+shift
+for p in "$@"; do
+  if [ -L "$p" ]; then
+    t=$(readlink "$p" 2>/dev/null || true)
+    printf 'L\0%s\0%s\0' "$p" "$t"
+  elif [ -d "$p" ]; then
+    m=$(stat -c '%a' "$p" 2>/dev/null || echo 755)
+    printf 'D\0%s\0%s\0' "$p" "$m"
+  elif [ -e "$p" ]; then
+    m=$(stat -c '%a' "$p" 2>/dev/null || echo 644)
+    printf 'F\0%s\0%s\0' "$p" "$m"
+  else
+    cand=${p%% -> *}
+    if [ "$cand" != "$p" ] && [ -L "$cand" ]; then
+      t=$(readlink "$cand" 2>/dev/null || true)
+      printf 'L\0%s\0%s\0' "$cand" "$t"
+    else
+      printf 'X\0%s\0\0' "$p"
+    fi
+  fi
+done
+"#;
+    let mut args = Vec::with_capacity(rel_paths.len() + 3);
+    args.push("-c".to_string());
+    args.push(script.to_string());
+    args.push("_".to_string());
+    args.push(guest_root.to_string());
+    args.extend(rel_paths.iter().cloned());
+
+    let mut opts = ExecOptions::new("sh", args);
+    opts.user = Some("root".to_string());
+    opts.timeout_ms = Some(10_000);
+    let res = vm
+        .exec(&opts)
+        .map_err(|e| CloakError::Vm(format!("inspect_guest_entries({guest_root}): {e}")))?;
+    if res.exit_code != Some(0) {
+        return Err(CloakError::Vm(format!(
+            "inspect_guest_entries({guest_root}) exited {:?}: {}",
+            res.exit_code,
+            res.stderr_lossy()
+        )));
+    }
+
+    let mut out = Vec::with_capacity(rel_paths.len());
+    let mut fields = res.stdout.split(|&b| b == 0);
+    while let (Some(kind_b), Some(path_b), Some(val_b)) =
+        (fields.next(), fields.next(), fields.next())
+    {
+        if kind_b.is_empty() {
+            break;
+        }
+        let path = String::from_utf8_lossy(path_b).into_owned();
+        let val = String::from_utf8_lossy(val_b);
+        let meta = match kind_b {
+            b"F" => GuestEntryMeta::File(u32::from_str_radix(val.trim(), 8).unwrap_or(0o644)),
+            b"D" => GuestEntryMeta::Dir(u32::from_str_radix(val.trim(), 8).unwrap_or(0o755)),
+            b"L" => GuestEntryMeta::Symlink(val.into_owned()),
+            _ => GuestEntryMeta::Unknown,
+        };
+        out.push((path, meta));
+    }
+    Ok(out)
 }
 
 /// Capture a [`CloakSnapshot`] from `vm` according to `mode`.
@@ -236,7 +345,7 @@ pub fn replay_cow_workspace(vm: &Vm, ws: &CapturedCowWorkspace) -> Result<(usize
 
     if !ws.entries.is_empty() {
         let tar_bytes = build_ustar_archive(&ws.entries)?;
-        let mut opts = ExecOptions::new("tar", ["-xf", "-", "-C", &ws.guest_path]);
+        let mut opts = ExecOptions::new("tar", ["-xpf", "-", "-C", &ws.guest_path]);
         opts.user = Some("root".to_string());
         opts.stdin = Some(tar_bytes);
         opts.timeout_ms = Some(15_000);
@@ -254,6 +363,15 @@ pub fn replay_cow_workspace(vm: &Vm, ws: &CapturedCowWorkspace) -> Result<(usize
     }
 
     Ok((replayed_entries, replayed_deletions))
+}
+
+/// Validate that all entries in `ws` can be encoded into a POSIX USTAR archive before
+/// discarding any live workspace state.
+pub(crate) fn validate_cow_workspace_replay(ws: &CapturedCowWorkspace) -> Result<()> {
+    if !ws.entries.is_empty() {
+        let _ = build_ustar_archive(&ws.entries)?;
+    }
+    Ok(())
 }
 
 /// Build a minimal POSIX USTAR tar archive in memory so binary files and arbitrary
@@ -276,17 +394,20 @@ fn build_ustar_archive(entries: &BTreeMap<String, CowEntrySnapshot>) -> Result<V
             }
             prefix.push_str(dir_part);
             if created_dirs.insert(prefix.clone()) {
-                push_ustar_entry(&mut out, &format!("{prefix}/"), b"", b'5', 0o755)?;
+                push_ustar_entry(&mut out, &format!("{prefix}/"), b"", b'5', 0o755, None)?;
             }
         }
         match entry {
-            CowEntrySnapshot::Dir => {
+            CowEntrySnapshot::Dir { mode } => {
                 if created_dirs.insert(clean.to_string()) {
-                    push_ustar_entry(&mut out, &format!("{clean}/"), b"", b'5', 0o755)?;
+                    push_ustar_entry(&mut out, &format!("{clean}/"), b"", b'5', *mode, None)?;
                 }
             }
-            CowEntrySnapshot::File(data) => {
-                push_ustar_entry(&mut out, clean, data, b'0', 0o644)?;
+            CowEntrySnapshot::File { data, mode } => {
+                push_ustar_entry(&mut out, clean, data, b'0', *mode, None)?;
+            }
+            CowEntrySnapshot::Symlink { target } => {
+                push_ustar_entry(&mut out, clean, b"", b'2', 0o777, Some(target.as_str()))?;
             }
         }
     }
@@ -302,6 +423,7 @@ fn push_ustar_entry(
     data: &[u8],
     typeflag: u8,
     mode: u32,
+    linkname: Option<&str>,
 ) -> Result<()> {
     let name_bytes = name.as_bytes();
     let (prefix_bytes, short_name) = if name_bytes.len() <= 100 {
@@ -320,13 +442,22 @@ fn push_ustar_entry(
 
     let mut hdr = [0u8; 512];
     hdr[..short_name.len()].copy_from_slice(short_name);
-    write_octal(&mut hdr[100..108], mode as u64);
+    write_octal(&mut hdr[100..108], (mode & 0o7777) as u64);
     write_octal(&mut hdr[108..116], 0); // uid
     write_octal(&mut hdr[116..124], 0); // gid
     write_octal(&mut hdr[124..136], data.len() as u64);
     write_octal(&mut hdr[136..148], now_epoch_ms() / 1000);
     hdr[148..156].fill(b' '); // checksum placeholder
     hdr[156] = typeflag;
+    if let Some(target) = linkname {
+        let target_bytes = target.as_bytes();
+        if target_bytes.len() > 100 {
+            return Err(CloakError::Vm(format!(
+                "cow symlink target too long for ustar header: {target:?}"
+            )));
+        }
+        hdr[157..157 + target_bytes.len()].copy_from_slice(target_bytes);
+    }
     hdr[257..263].copy_from_slice(b"ustar\0");
     hdr[263..265].copy_from_slice(b"00");
     if !prefix_bytes.is_empty() {
@@ -395,9 +526,8 @@ impl SnapshotHistory {
         self.entries.iter().map(CloakSnapshot::summary).collect()
     }
 
-    /// Pop `steps` snapshots from the stack and return the target snapshot to restore.
-    /// `steps = 1` pops the most recent pre-command snapshot (undoing the last command).
-    pub fn pop_steps(&mut self, steps: usize) -> Result<CloakSnapshot> {
+    /// Return the target snapshot `steps` back without mutating history.
+    pub fn peek_steps(&self, steps: usize) -> Result<CloakSnapshot> {
         if steps == 0 {
             return Err(CloakError::NoHistory("undo steps must be >= 1".into()));
         }
@@ -408,8 +538,32 @@ impl SnapshotHistory {
             )));
         }
         let target_idx = self.entries.len() - steps;
-        let target = self.entries[target_idx].clone();
+        Ok(self.entries[target_idx].clone())
+    }
+
+    /// Commit a previously peeked `steps` pop by truncating history.
+    pub fn commit_pop_steps(&mut self, steps: usize) {
+        let target_idx = self.entries.len().saturating_sub(steps);
         self.entries.truncate(target_idx);
+    }
+
+    /// Run `restore` against the target snapshot `steps` back, truncating history
+    /// only if `restore` succeeds.
+    pub fn pop_steps_with<F, T>(&mut self, steps: usize, restore: F) -> Result<T>
+    where
+        F: FnOnce(&CloakSnapshot) -> Result<T>,
+    {
+        let target = self.peek_steps(steps)?;
+        let result = restore(&target)?;
+        self.commit_pop_steps(steps);
+        Ok(result)
+    }
+
+    /// Pop `steps` snapshots from the stack and return the target snapshot to restore.
+    /// `steps = 1` pops the most recent pre-command snapshot (undoing the last command).
+    pub fn pop_steps(&mut self, steps: usize) -> Result<CloakSnapshot> {
+        let target = self.peek_steps(steps)?;
+        self.commit_pop_steps(steps);
         Ok(target)
     }
 
@@ -426,16 +580,96 @@ impl SnapshotHistory {
 mod tests {
     use super::*;
 
+    fn verify_ustar_checksum(hdr: &[u8]) {
+        assert_eq!(hdr.len(), 512);
+        let stored_str = std::str::from_utf8(&hdr[148..154]).unwrap().trim();
+        let stored = u32::from_str_radix(stored_str, 8).unwrap();
+        let computed: u32 = hdr
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| {
+                if (148..156).contains(&i) {
+                    b' ' as u32
+                } else {
+                    b as u32
+                }
+            })
+            .sum();
+        assert_eq!(stored, computed);
+    }
+
     #[test]
     fn ustar_archive_builds_valid_checksum() {
         let mut entries = BTreeMap::new();
         entries.insert(
             "dir/hello.txt".to_string(),
-            CowEntrySnapshot::File(b"hello world\n".to_vec()),
+            CowEntrySnapshot::File {
+                data: b"hello world\n".to_vec(),
+                mode: 0o644,
+            },
         );
         let tar = build_ustar_archive(&entries).unwrap();
         // 1 dir header + 1 file header + 1 data block + 2 EOF blocks = 5 * 512 bytes
         assert_eq!(tar.len(), 5 * 512);
         assert_eq!(&tar[257..262], b"ustar");
+        verify_ustar_checksum(&tar[0..512]);
+        verify_ustar_checksum(&tar[512..1024]);
+    }
+
+    #[test]
+    fn ustar_preserves_mode() {
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "s.sh".to_string(),
+            CowEntrySnapshot::File {
+                data: b"#!/bin/sh\necho ok\n".to_vec(),
+                mode: 0o755,
+            },
+        );
+        entries.insert(
+            "link".to_string(),
+            CowEntrySnapshot::Symlink {
+                target: "s.sh".to_string(),
+            },
+        );
+        let tar = build_ustar_archive(&entries).unwrap();
+        // BTreeMap order: "link" (header only) then "s.sh" (header + 1 data block)
+        let link_hdr = &tar[0..512];
+        verify_ustar_checksum(link_hdr);
+        assert_eq!(link_hdr[156], b'2');
+        assert_eq!(&link_hdr[157..161], b"s.sh");
+
+        let file_hdr = &tar[512..1024];
+        verify_ustar_checksum(file_hdr);
+        assert_eq!(file_hdr[156], b'0');
+        let mode_str = std::str::from_utf8(&file_hdr[100..107]).unwrap().trim();
+        assert_eq!(u32::from_str_radix(mode_str, 8).unwrap(), 0o755);
+    }
+
+    #[test]
+    fn pop_steps_keeps_history_on_restore_error() {
+        let mut history = SnapshotHistory::new(8);
+        for i in 1..=2 {
+            history.push(CloakSnapshot {
+                id: i,
+                label: None,
+                command: Some(format!("cmd-{i}")),
+                created_at_ms: 0,
+                mode: SnapshotMode::WorkspaceFast,
+                capture_duration: Duration::ZERO,
+                registry_version: 0,
+                ram: None,
+                vm_snapshot: None,
+                workspaces: Vec::new(),
+            });
+        }
+
+        let err: Result<()> = history.pop_steps_with(1, |_| Err(CloakError::Vm("boom".into())));
+        assert!(err.is_err());
+        assert_eq!(history.len(), 2, "history must not be truncated on error");
+
+        let ok = history.pop_steps_with(1, |snap| Ok(snap.id)).unwrap();
+        assert_eq!(ok, 2);
+        assert_eq!(history.len(), 1);
     }
 }

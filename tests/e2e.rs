@@ -754,3 +754,73 @@ for line in sys.stdin:
 
     sh.shutdown();
 }
+
+#[test]
+fn e2e_dynamic_mount_survives_full_ram_undo() {
+    let extra_dir = tempfile::tempdir().expect("tempdir for dynamic mount");
+    std::fs::write(extra_dir.path().join("seed.txt"), "seed\n").unwrap();
+
+    let cfg = CloakConfig::default().with_snapshot_mode(SnapshotMode::FullRam);
+    let mut sh = CloakShell::boot(cfg).expect("boot FullRam shell");
+
+    sh.mount_cow(extra_dir.path(), "/extra")
+        .expect("dynamic mount_cow");
+    let w = sh.exec("echo a > /extra/x").expect("write /extra/x");
+    assert_eq!(w.exit_code, Some(0), "stderr={}", w.stderr);
+    let noop = sh.exec("true").expect("noop before undo");
+    assert_eq!(noop.exit_code, Some(0));
+
+    sh.undo().expect("undo in FullRam with dynamic mount");
+
+    let r = sh
+        .exec("cat /extra/x && cat /extra/seed.txt")
+        .expect("read /extra/x after FullRam undo");
+    assert_eq!(r.exit_code, Some(0), "stderr={}", r.stderr);
+    assert_eq!(r.stdout.trim(), "a\nseed");
+
+    let diff = sh
+        .workspace_diff("/extra")
+        .expect("workspace_diff(/extra) after undo");
+    assert!(diff.created.contains(&"x".to_string()), "diff={diff:?}");
+
+    sh.shutdown();
+}
+
+#[test]
+fn e2e_undo_preserves_exec_mode_and_symlinks() {
+    let host_dir = tempfile::tempdir().expect("tempdir for undo mode/symlink");
+    std::fs::write(host_dir.path().join("keep.txt"), "keep\n").unwrap();
+
+    let cfg = CloakConfig::default()
+        .with_cow_mount(host_dir.path(), "/work")
+        .with_snapshot_mode(SnapshotMode::WorkspaceFast);
+    let mut sh = CloakShell::boot(cfg).expect("boot WorkspaceFast shell");
+
+    let setup = sh
+        .exec("printf '#!/bin/sh\necho ok\n' > /work/s.sh && chmod +x /work/s.sh && ln -s keep.txt /work/l")
+        .expect("setup script and symlink");
+    assert_eq!(setup.exit_code, Some(0), "stderr={}", setup.stderr);
+    let noop = sh.exec("true").expect("noop");
+    assert_eq!(noop.exit_code, Some(0));
+
+    sh.undo().expect("undo noop");
+
+    let check_exec = sh.exec("test -x /work/s.sh").expect("check -x");
+    let check_link = sh
+        .exec("test -L /work/l && readlink /work/l")
+        .expect("check -L");
+    assert_eq!(
+        check_exec.exit_code,
+        Some(0),
+        "exec bit lost on /work/s.sh after undo!"
+    );
+    assert_eq!(
+        check_link.exit_code,
+        Some(0),
+        "symlink /work/l broken after undo: stdout={}",
+        check_link.stdout
+    );
+    assert_eq!(check_link.stdout.trim(), "keep.txt");
+
+    sh.shutdown();
+}

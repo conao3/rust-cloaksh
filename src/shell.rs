@@ -361,9 +361,28 @@ impl CloakShell {
     }
 
     /// Undo the last `steps` commands by restoring the snapshot captured before the target command.
+    /// History is only truncated after the restore succeeds.
     pub fn undo_steps(&mut self, steps: usize) -> Result<RestoreReport> {
-        let target = self.history.pop_steps(steps)?;
-        self.restore_snapshot(&target)
+        let target = self.history.peek_steps(steps)?;
+        let report = self.restore_snapshot(&target)?;
+        self.history.commit_pop_steps(steps);
+        Ok(report)
+    }
+
+    fn current_mounts(&self) -> Vec<MountSpec> {
+        let mut mounts = self.config.vm.mounts.clone();
+        let ws_guard = self.workspaces.read().unwrap();
+        for ws in ws_guard.iter() {
+            if !mounts.iter().any(|m| m.guest_path == ws.guest_path) {
+                mounts.push(MountSpec {
+                    host_path: ws.host_path.clone(),
+                    guest_path: ws.guest_path.clone(),
+                    read_only: false,
+                    copy_on_write: ws.copy_on_write,
+                });
+            }
+        }
+        mounts
     }
 
     /// Restore this shell to a specific [`CloakSnapshot`].
@@ -376,7 +395,7 @@ impl CloakShell {
             // Resume new VM from live RAM checkpoint FIRST, then retire old VM asynchronously
             // so teardown latency never blocks the undo() critical path.
             let restored_vm = Arc::new(restore_vm_from_ram(ram)?);
-            let mounts_snapshot = self.config.vm.mounts.clone();
+            let mounts_snapshot = self.current_mounts();
             reattach_mounts_after_ram_restore(&restored_vm, &mounts_snapshot)?;
             let new_bridge = VsockBridgeServer::start(
                 &restored_vm,
@@ -422,15 +441,47 @@ impl CloakShell {
             })
         } else {
             // Fast in-place :cow workspace rollback (no VM restart!).
-            let vm = self.vm()?;
+            // Validate all archives before discarding live workspace state, and keep a
+            // pre-discard capture to roll back if a replay fails mid-way.
             for ws in &snap.workspaces {
-                vm.discard_workspace(&ws.guest_path).map_err(|e| {
-                    CloakError::Vm(format!("discard_workspace({}): {e}", ws.guest_path))
-                })?;
-                if !ws.is_empty() {
-                    let (e, d) = replay_cow_workspace(vm, ws)?;
-                    total_entries += e;
-                    total_deletions += d;
+                crate::snapshot::validate_cow_workspace_replay(ws)?;
+            }
+            let vm = self.vm()?;
+            let ws_mappings = self.workspaces.read().unwrap().clone();
+            let pre_discard = crate::snapshot::capture_cow_workspaces(vm, &ws_mappings).ok();
+            let mut applied = Vec::new();
+            for ws in &snap.workspaces {
+                let step: Result<(usize, usize)> = (|| {
+                    vm.discard_workspace(&ws.guest_path).map_err(|e| {
+                        CloakError::Vm(format!("discard_workspace({}): {e}", ws.guest_path))
+                    })?;
+                    if !ws.is_empty() {
+                        replay_cow_workspace(vm, ws)
+                    } else {
+                        Ok((0, 0))
+                    }
+                })();
+                match step {
+                    Ok((e, d)) => {
+                        applied.push(ws.guest_path.as_str());
+                        total_entries += e;
+                        total_deletions += d;
+                    }
+                    Err(err) => {
+                        if let Some(ref prev) = pre_discard {
+                            for prev_ws in prev {
+                                if applied.contains(&prev_ws.guest_path.as_str())
+                                    || prev_ws.guest_path == ws.guest_path
+                                {
+                                    let _ = vm.discard_workspace(&prev_ws.guest_path);
+                                    if !prev_ws.is_empty() {
+                                        let _ = replay_cow_workspace(vm, prev_ws);
+                                    }
+                                }
+                            }
+                        }
+                        return Err(err);
+                    }
                 }
             }
             Ok(RestoreReport {
@@ -455,7 +506,8 @@ impl CloakShell {
     pub fn fork_from_snapshot(&self, snap: &CloakSnapshot) -> Result<CloakShell> {
         let child_vm = Arc::new(if let Some(ram) = &snap.ram {
             let vm = restore_vm_from_ram(ram)?;
-            reattach_mounts_after_ram_restore(&vm, &self.config.vm.mounts)?;
+            let mounts_snapshot = self.current_mounts();
+            reattach_mounts_after_ram_restore(&vm, &mounts_snapshot)?;
             vm
         } else if let Some(vm_snap) = &snap.vm_snapshot {
             vm_snap
