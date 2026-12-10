@@ -16,6 +16,7 @@ pub const MSG_OPEN: u8 = 0x01;
 pub const MSG_STDIN_DATA: u8 = 0x02;
 pub const MSG_STDIN_EOF: u8 = 0x03;
 pub const MSG_PIPE_CLOSED: u8 = 0x04;
+pub const MSG_SIGNAL: u8 = 0x05;
 
 pub const MSG_STDOUT_DATA: u8 = 0x11;
 pub const MSG_STDERR_DATA: u8 = 0x12;
@@ -75,7 +76,11 @@ pub fn write_frame(
 }
 
 /// Write an `MSG_EXIT` frame carrying the guest process exit code.
-pub fn write_exit(stream: &VsockStream, exit_code: i32, deadline: Option<Instant>) -> io::Result<()> {
+pub fn write_exit(
+    stream: &VsockStream,
+    exit_code: i32,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
     write_frame(stream, MSG_EXIT, &exit_code.to_le_bytes(), deadline)
 }
 
@@ -207,6 +212,9 @@ mod tests {
         assert_eq!(req.program, "gh");
         assert_eq!(req.cwd, "/work");
         assert_eq!(req.args, vec!["pr", "list"]);
-        assert_eq!(req.guest_env.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+        assert_eq!(
+            req.guest_env.get("PATH").map(String::as_str),
+            Some("/usr/bin:/bin")
+        );
     }
 }

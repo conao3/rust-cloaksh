@@ -3,7 +3,8 @@
 //! Presents a real Linux 7.x micro-VM (standard POSIX shell, pipes, redirects,
 //! Copy-on-Write `:cow` workspaces, per-command snapshots with `undo` / `fork`)
 //! while bridging selected guest commands (`/usr/bin/<cmd>`) over `AF_VSOCK`
-//! directly into host-side Rust closures.
+//! directly into host-side Rust closures, policy-wrapped host CLIs, or external
+//! stdio MCP servers.
 //!
 //! Host secrets and policy checks stay exclusively on the host: they never appear
 //! in guest RAM, `env`, `/proc`, or mounted filesystems.
@@ -11,18 +12,26 @@
 pub mod bridge;
 pub mod error;
 pub mod mcp;
+pub mod mcp_bridge;
 pub mod policy;
 pub mod protocol;
 pub mod shell;
 pub mod snapshot;
 
-pub use bridge::{HostContext, HostHandler, RegisteredProgram, WorkspaceMapping};
-pub use error::{Result, CloakError};
+pub use bridge::{
+    CancellationToken, HostContext, HostHandler, RegisteredProgram, ResolvedMountPath,
+    WorkspaceMapping,
+};
+pub use error::{CloakError, Result};
 pub use mcp::CloakMcpServer;
-pub use policy::{SubcommandPolicy, native_rg_program, sample_gh_program, secret_policy_program};
-pub use shell::{ExecOutput, CloakConfig, CloakShell};
+pub use mcp_bridge::{BridgedMcpTool, McpBridgeClient, McpBridgeConfig};
+pub use policy::{
+    HostCommandSpec, SubcommandPolicy, host_command_program, native_rg_program, sample_gh_program,
+    secret_policy_program,
+};
+pub use shell::{CloakConfig, CloakShell, ExecOutput};
 pub use snapshot::{
-    CapturedCowWorkspace, CowEntrySnapshot, RestoreReport, SnapshotMode, SnapshotSummary,
-    CloakSnapshot,
+    CapturedCowWorkspace, CloakSnapshot, CowEntrySnapshot, RestoreReport, SnapshotMode,
+    SnapshotSummary,
 };
 pub use unkernel_rs::{ExecOptions, MountSpec, VmConfig, WorkspaceDiff};

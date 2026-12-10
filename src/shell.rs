@@ -3,12 +3,13 @@
 //! snapshots for `undo(n)` / `fork()`, and manages `:cow` workspace diffs/commits.
 
 use crate::bridge::{
-    GUEST_BRIDGE_PATH, HostContext, ProgramRegistry, RegisteredProgram, CLOAK_BRIDGE_BINARY,
+    CLOAK_BRIDGE_BINARY, GUEST_BRIDGE_PATH, HostContext, ProgramRegistry, RegisteredProgram,
     VsockBridgeServer, WorkspaceMapping,
 };
-use crate::error::{Result, CloakError};
+use crate::error::{CloakError, Result};
+use crate::mcp_bridge::{BridgedMcpTool, McpBridgeClient, McpBridgeConfig};
 use crate::snapshot::{
-    RestoreReport, SnapshotHistory, SnapshotMode, SnapshotSummary, CloakSnapshot, capture_snapshot,
+    CloakSnapshot, RestoreReport, SnapshotHistory, SnapshotMode, SnapshotSummary, capture_snapshot,
     replay_cow_workspace,
 };
 use serde::{Deserialize, Serialize};
@@ -35,10 +36,12 @@ pub struct CloakConfig {
 
 impl Default for CloakConfig {
     fn default() -> Self {
-        let mut vm = VmConfig::default();
-        vm.offline = false;
-        vm.memory_mib = 128;
-        vm.cpus = 1;
+        let vm = VmConfig {
+            offline: false,
+            memory_mib: 128,
+            cpus: 1,
+            ..VmConfig::default()
+        };
         Self {
             vm,
             snapshot_mode: SnapshotMode::FullRam,
@@ -129,12 +132,13 @@ impl ExecOutput {
 /// commands, per-command snapshots, `undo(n)` / `fork()`, and `:cow` workspaces.
 pub struct CloakShell {
     config: CloakConfig,
-    vm: Option<Vm>,
+    vm: Option<Arc<Vm>>,
     bridge: Option<VsockBridgeServer>,
     registry: ProgramRegistry,
     workspaces: Arc<RwLock<Vec<WorkspaceMapping>>>,
     history: SnapshotHistory,
     named_snapshots: BTreeMap<String, CloakSnapshot>,
+    mcp_clients: Vec<Arc<McpBridgeClient>>,
 }
 
 impl CloakShell {
@@ -162,8 +166,9 @@ impl CloakShell {
             Vec::new()
         };
 
-        let vm = Vm::boot(boot_vm_cfg)
-            .map_err(|e| CloakError::Vm(format!("Vm::boot failed: {e}")))?;
+        let vm = Arc::new(
+            Vm::boot(boot_vm_cfg).map_err(|e| CloakError::Vm(format!("Vm::boot failed: {e}")))?,
+        );
 
         for m in &deferred_mounts {
             if m.copy_on_write {
@@ -198,12 +203,13 @@ impl CloakShell {
             workspaces: workspaces_arc,
             history,
             named_snapshots: BTreeMap::new(),
+            mcp_clients: Vec::new(),
         })
     }
 
     fn vm(&self) -> Result<&Vm> {
         self.vm
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| CloakError::Vm("VM has been shut down".into()))
     }
 
@@ -224,6 +230,22 @@ impl CloakShell {
         install_program_stubs(self.vm()?, std::slice::from_ref(&prog))?;
         self.registry.insert(prog);
         Ok(())
+    }
+
+    /// Connect to an external stdio JSON-RPC 2.0 MCP server on the host, discover its tools,
+    /// and mount each permitted tool as `/usr/bin/<prefix><tool>` inside the guest.
+    pub fn register_mcp_server(&mut self, cfg: &McpBridgeConfig) -> Result<Vec<BridgedMcpTool>> {
+        let client = Arc::new(McpBridgeClient::connect(cfg)?);
+        let tools = client.tools();
+        let progs = client.build_programs()?;
+        if !progs.is_empty() {
+            install_program_stubs(self.vm()?, &progs)?;
+            for p in progs {
+                self.registry.insert(p);
+            }
+        }
+        self.mcp_clients.push(client);
+        Ok(tools)
     }
 
     /// List all currently registered host programs.
@@ -353,7 +375,7 @@ impl CloakShell {
         if let Some(ram) = &snap.ram {
             // Resume new VM from live RAM checkpoint FIRST, then retire old VM asynchronously
             // so teardown latency never blocks the undo() critical path.
-            let restored_vm = restore_vm_from_ram(ram)?;
+            let restored_vm = Arc::new(restore_vm_from_ram(ram)?);
             let mounts_snapshot = self.config.vm.mounts.clone();
             reattach_mounts_after_ram_restore(&restored_vm, &mounts_snapshot)?;
             let new_bridge = VsockBridgeServer::start(
@@ -431,7 +453,7 @@ impl CloakShell {
 
     /// Fork an independent child [`CloakShell`] starting from an existing [`CloakSnapshot`].
     pub fn fork_from_snapshot(&self, snap: &CloakSnapshot) -> Result<CloakShell> {
-        let child_vm = if let Some(ram) = &snap.ram {
+        let child_vm = Arc::new(if let Some(ram) = &snap.ram {
             let vm = restore_vm_from_ram(ram)?;
             reattach_mounts_after_ram_restore(&vm, &self.config.vm.mounts)?;
             vm
@@ -443,11 +465,14 @@ impl CloakShell {
             return Err(CloakError::Vm(
                 "snapshot contains neither RAM checkpoint nor VmSnapshot".into(),
             ));
-        };
+        });
         let child_registry = self.registry.snapshot_clone();
         let child_workspaces = Arc::new(RwLock::new(self.workspaces.read().unwrap().clone()));
-        let child_bridge =
-            VsockBridgeServer::start(&child_vm, child_registry.clone(), Arc::clone(&child_workspaces))?;
+        let child_bridge = VsockBridgeServer::start(
+            &child_vm,
+            child_registry.clone(),
+            Arc::clone(&child_workspaces),
+        )?;
 
         // If booted from Tier-A VmSnapshot (no RAM restore), install bridge + stubs.
         if snap.ram.is_none() {
@@ -472,6 +497,7 @@ impl CloakShell {
             workspaces: child_workspaces,
             history: self.history.clone_history(),
             named_snapshots: self.named_snapshots.clone(),
+            mcp_clients: self.mcp_clients.clone(),
         })
     }
 

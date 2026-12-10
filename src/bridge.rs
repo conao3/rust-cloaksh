@@ -1,35 +1,94 @@
-//! Host-side program bridge (`VsockBridgeServer`, `HostContext`, `HostHandler`).
+//! Host-side program bridge (`VsockBridgeServer`, `HostContext`, `HostHandler`, `CancellationToken`).
 //!
 //! Each registered host program is exposed inside the guest Linux VM as a small
 //! executable shebang file at `/usr/bin/<name>` invoking `/usr/lib/cloaksh/cloak-bridge`.
 //! When any guest process (including inside shell pipelines or redirects) executes it,
 //! the stub opens an `AF_VSOCK` stream to the host and transparently bridges
-//! `args`, `cwd`, `stdin`, `stdout`, `stderr`, and `exit_code` to the registered
-//! Rust closure.
+//! `args`, `cwd`, `stdin`, `stdout`, `stderr`, signals (`SIGINT`/`SIGTERM`/`SIGHUP`),
+//! and `exit_code` to the registered Rust closure.
 
-use crate::error::{Result, CloakError};
+use crate::error::{CloakError, Result};
 use crate::protocol::{
-    BRIDGE_IO_CHUNK, MSG_OPEN, MSG_PIPE_CLOSED, MSG_STDERR_DATA, MSG_STDIN_DATA, MSG_STDIN_EOF,
-    MSG_STDOUT_DATA, CLOAK_BRIDGE_PORT, decode_open, read_frame, write_exit, write_frame,
+    BRIDGE_IO_CHUNK, CLOAK_BRIDGE_PORT, MSG_OPEN, MSG_PIPE_CLOSED, MSG_SIGNAL, MSG_STDERR_DATA,
+    MSG_STDIN_DATA, MSG_STDIN_EOF, MSG_STDOUT_DATA, decode_open, read_frame, write_exit,
+    write_frame,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
-use unkernel_rs::{Vm, VsockStream};
+use unkernel_rs::{Vm, VsockStream, WorkspaceDiff};
 
-/// Embedded static `aarch64-linux-musl` guest bridge binary (~66 KiB).
+/// Embedded static `aarch64-linux-musl` guest bridge binary.
 pub const CLOAK_BRIDGE_BINARY: &[u8] = include_bytes!("../guest/cloak-bridge.aarch64");
 pub const GUEST_BRIDGE_PATH: &str = "/usr/lib/cloaksh/cloak-bridge";
+
+/// Sentinel stored in [`CancellationToken`] when the guest disconnected (`SIGKILL` / EOF).
+const CANCEL_DISCONNECTED: i32 = -1;
+
+/// Cloneable cancellation token triggered when the guest process receives a signal
+/// (`SIGINT`, `SIGTERM`, `SIGHUP`) or terminates unexpectedly.
+#[derive(Clone, Default)]
+pub struct CancellationToken {
+    /// `0` = active, `>0` = POSIX signal number, `-1` = guest disconnected.
+    state: Arc<AtomicI32>,
+}
+
+impl CancellationToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Trigger cancellation with a POSIX signal number (`> 0`) or disconnect sentinel (`-1`).
+    pub(crate) fn trigger(&self, signal_or_sentinel: i32) {
+        let _ =
+            self.state
+                .compare_exchange(0, signal_or_sentinel, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// Returns `true` if the guest process was signalled or disconnected.
+    pub fn is_cancelled(&self) -> bool {
+        self.state.load(Ordering::Acquire) != 0
+    }
+
+    /// Returns the POSIX signal number if cancelled by a guest signal (`SIGINT` = 2, `SIGTERM` = 15, etc.).
+    pub fn signal(&self) -> Option<i32> {
+        let v = self.state.load(Ordering::Acquire);
+        if v > 0 { Some(v) } else { None }
+    }
+
+    /// Recommended POSIX exit code (`128 + signal`, or `130` if disconnected).
+    pub fn exit_code(&self) -> i32 {
+        match self.signal() {
+            Some(sig) => 128 + sig,
+            None => 130,
+        }
+    }
+}
 
 /// Mapping between a guest `:cow` / host mount path and its backing host directory.
 #[derive(Debug, Clone)]
 pub struct WorkspaceMapping {
     pub guest_path: String,
     pub host_path: PathBuf,
+    pub copy_on_write: bool,
+}
+
+/// Resolved guest path inside a configured mount.
+#[derive(Debug, Clone)]
+pub struct ResolvedMountPath {
+    /// Guest mount root (e.g. `"/work"`).
+    pub guest_mount: String,
+    /// Host backing directory for the mount.
+    pub host_root: PathBuf,
+    /// Relative POSIX path inside the mount (empty string for mount root itself).
+    pub rel_path: String,
+    /// Full path on the host filesystem (`host_root.join(rel_path)`).
+    pub host_path: PathBuf,
+    /// Whether this mount uses Copy-on-Write (`:cow`) staging.
     pub copy_on_write: bool,
 }
 
@@ -43,16 +102,18 @@ pub struct HostContext<'a> {
     pub ppid: u32,
     pub uid: u32,
     pub gid: u32,
-    pub stdin: &'a mut dyn Read,
-    pub stdout: &'a mut dyn Write,
-    pub stderr: &'a mut dyn Write,
+    pub stdin: &'a mut (dyn Read + Send),
+    pub stdout: &'a mut (dyn Write + Send),
+    pub stderr: &'a mut (dyn Write + Send),
     pub(crate) workspaces: &'a [WorkspaceMapping],
+    pub(crate) vm: Weak<Vm>,
+    pub(crate) cancel: CancellationToken,
 }
 
 impl<'a> HostContext<'a> {
     /// Resolve a guest path (absolute or relative to `self.cwd`) onto a mounted host directory,
-    /// rejecting path traversal (`..`) outside the mount root.
-    pub fn resolve_host_path(&self, guest_path: &str) -> Option<PathBuf> {
+    /// returning both mount metadata and host path, rejecting `..` traversal outside mount roots.
+    pub fn resolve_mount_path(&self, guest_path: &str) -> Option<ResolvedMountPath> {
         let abs = if guest_path.starts_with('/') {
             normalize_posix_path(guest_path)
         } else {
@@ -62,18 +123,62 @@ impl<'a> HostContext<'a> {
         for m in self.workspaces {
             let mount = m.guest_path.trim_end_matches('/');
             if abs == mount {
-                return Some(m.host_path.clone());
+                return Some(ResolvedMountPath {
+                    guest_mount: m.guest_path.clone(),
+                    host_root: m.host_path.clone(),
+                    rel_path: String::new(),
+                    host_path: m.host_path.clone(),
+                    copy_on_write: m.copy_on_write,
+                });
             }
             if let Some(rest) = abs.strip_prefix(&format!("{mount}/")) {
-                return Some(m.host_path.join(rest));
+                return Some(ResolvedMountPath {
+                    guest_mount: m.guest_path.clone(),
+                    host_root: m.host_path.clone(),
+                    rel_path: rest.to_string(),
+                    host_path: m.host_path.join(rest),
+                    copy_on_write: m.copy_on_write,
+                });
             }
         }
         None
     }
 
+    /// Resolve a guest path (absolute or relative to `self.cwd`) onto a mounted host directory.
+    pub fn resolve_host_path(&self, guest_path: &str) -> Option<PathBuf> {
+        self.resolve_mount_path(guest_path).map(|r| r.host_path)
+    }
+
+    /// Inspect pending `:cow` workspace mutations for `guest_mount` (e.g. `"/work"`).
+    pub fn workspace_diff(&self, guest_mount: &str) -> Option<WorkspaceDiff> {
+        let vm = self.vm.upgrade()?;
+        vm.workspace_diff(guest_mount).ok()
+    }
+
+    /// Read the effective staged (or host-backed) bytes of `rel_path` inside a `:cow` mount.
+    pub fn read_workspace_file(&self, guest_mount: &str, rel_path: &str) -> Option<Vec<u8>> {
+        let vm = self.vm.upgrade()?;
+        vm.read_workspace_file(guest_mount, rel_path).ok().flatten()
+    }
+
     /// Return the configured host mount mappings.
     pub fn workspaces(&self) -> &[WorkspaceMapping] {
         self.workspaces
+    }
+
+    /// Clone the [`CancellationToken`] notified when the guest process receives a signal or dies.
+    pub fn cancellation(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    /// Returns `true` if the guest process has been signalled (`SIGINT`/`SIGTERM`/`SIGHUP`) or died.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// Returns the guest POSIX signal number if cancelled by a signal.
+    pub fn cancel_signal(&self) -> Option<i32> {
+        self.cancel.signal()
     }
 
     /// Convenience helper to read all of `stdin` into a UTF-8 string.
@@ -333,11 +438,12 @@ pub struct VsockBridgeServer {
 
 impl VsockBridgeServer {
     pub fn start(
-        vm: &Vm,
+        vm: &Arc<Vm>,
         registry: ProgramRegistry,
         workspaces: Arc<RwLock<Vec<WorkspaceMapping>>>,
     ) -> Result<Self> {
         let listener = vm.vsock_listen(CLOAK_BRIDGE_PORT);
+        let vm_weak = Arc::downgrade(vm);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
 
@@ -349,9 +455,10 @@ impl VsockBridgeServer {
                         Ok(stream) => {
                             let reg = registry.clone();
                             let ws = Arc::clone(&workspaces);
+                            let vm_w = Weak::clone(&vm_weak);
                             let _ = std::thread::Builder::new()
                                 .name("cloaksh-hostprog".into())
-                                .spawn(move || handle_connection(stream, reg, ws));
+                                .spawn(move || handle_connection(stream, reg, ws, vm_w));
                         }
                         Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
                         Err(_) => break,
@@ -384,12 +491,14 @@ fn handle_connection(
     stream: VsockStream,
     registry: ProgramRegistry,
     workspaces: Arc<RwLock<Vec<WorkspaceMapping>>>,
+    vm_weak: Weak<Vm>,
 ) {
     let open = match read_frame(&stream, None) {
         Ok((MSG_OPEN, payload)) => match decode_open(&payload) {
             Ok(req) => req,
             Err(err) => {
-                let _ = send_error_and_exit(&stream, &format!("cloaksh: bad open frame: {err}\n"), 126);
+                let _ =
+                    send_error_and_exit(&stream, &format!("cloaksh: bad open frame: {err}\n"), 126);
                 return;
             }
         },
@@ -407,7 +516,10 @@ fn handle_connection(
     let Some(program) = registry.get(&open.program) else {
         let _ = send_error_and_exit(
             &stream,
-            &format!("cloaksh: host program {:?} is not registered\n", open.program),
+            &format!(
+                "cloaksh: host program {:?} is not registered\n",
+                open.program
+            ),
             127,
         );
         return;
@@ -415,9 +527,14 @@ fn handle_connection(
 
     let stdin_queue = StdinQueue::new();
     let stdout_broken = Arc::new(AtomicBool::new(false));
+    let cancel = CancellationToken::new();
+    let handler_done = Arc::new(AtomicBool::new(false));
+
     let rx_stream = stream.clone();
     let rx_queue = Arc::clone(&stdin_queue);
     let rx_broken = Arc::clone(&stdout_broken);
+    let rx_cancel = cancel.clone();
+    let rx_done = Arc::clone(&handler_done);
 
     let rx_thread = std::thread::Builder::new()
         .name("cloaksh-stdin-rx".into())
@@ -427,13 +544,26 @@ fn handle_connection(
                     Ok((MSG_STDIN_DATA, data)) => rx_queue.push(&data),
                     Ok((MSG_STDIN_EOF, _)) => {
                         rx_queue.mark_eof();
-                        break;
+                        // Keep reading for MSG_SIGNAL / MSG_PIPE_CLOSED until stream closes.
                     }
                     Ok((MSG_PIPE_CLOSED, _)) => {
                         rx_broken.store(true, Ordering::Release);
                     }
+                    Ok((MSG_SIGNAL, payload)) => {
+                        let sig = if payload.len() >= 4 {
+                            u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
+                                as i32
+                        } else {
+                            15
+                        };
+                        rx_cancel.trigger(sig);
+                        rx_queue.mark_eof();
+                    }
                     Ok(_) => {}
                     Err(_) => {
+                        if !rx_done.load(Ordering::Acquire) {
+                            rx_cancel.trigger(CANCEL_DISCONNECTED);
+                        }
                         rx_queue.mark_eof();
                         break;
                     }
@@ -473,26 +603,33 @@ fn handle_connection(
         stdout: &mut stdout_writer,
         stderr: &mut stderr_writer,
         workspaces: &ws_snapshot,
+        vm: vm_weak,
+        cancel,
     };
 
-    let exit_code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        (program.handler)(&mut ctx)
-    }))
-    .unwrap_or_else(|_| {
-        let _ = writeln!(ctx.stderr, "cloaksh: host program {:?} panicked", open.program);
-        126
-    });
+    let exit_code =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (program.handler)(&mut ctx)))
+            .unwrap_or_else(|_| {
+                let _ = writeln!(
+                    ctx.stderr,
+                    "cloaksh: host program {:?} panicked",
+                    open.program
+                );
+                126
+            });
 
+    handler_done.store(true, Ordering::Release);
     drop(stdin_reader);
     {
         let _guard = tx_lock.lock().unwrap();
         let _ = write_exit(&stream, exit_code, None);
     }
     stream.shutdown_write();
+    // Wait briefly for guest to close after receiving MSG_EXIT, then close unconditionally.
+    stream.close();
     if let Some(t) = rx_thread {
         let _ = t.join();
     }
-    stream.close();
 }
 
 fn send_error_and_exit(stream: &VsockStream, msg: &str, code: i32) -> io::Result<()> {

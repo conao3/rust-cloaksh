@@ -19,6 +19,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
@@ -49,10 +50,43 @@ extern char **environ;
 #define MSG_STDIN_DATA  0x02
 #define MSG_STDIN_EOF   0x03
 #define MSG_PIPE_CLOSED 0x04
+#define MSG_SIGNAL      0x05
 
 #define MSG_STDOUT_DATA 0x11
 #define MSG_STDERR_DATA 0x12
 #define MSG_EXIT        0x13
+
+static int g_sig_pipe[2] = {-1, -1};
+
+static void on_guest_signal(int sig) {
+    if (g_sig_pipe[1] >= 0) {
+        uint8_t b = (uint8_t)(sig & 0xff);
+        ssize_t ignored = write(g_sig_pipe[1], &b, 1);
+        (void)ignored;
+    }
+}
+
+static void setup_signal_pipe(void) {
+    if (pipe(g_sig_pipe) != 0) {
+        g_sig_pipe[0] = -1;
+        g_sig_pipe[1] = -1;
+        return;
+    }
+    for (int i = 0; i < 2; i++) {
+        int fl = fcntl(g_sig_pipe[i], F_GETFL, 0);
+        if (fl >= 0) (void)fcntl(g_sig_pipe[i], F_SETFL, fl | O_NONBLOCK);
+        int fdfl = fcntl(g_sig_pipe[i], F_GETFD, 0);
+        if (fdfl >= 0) (void)fcntl(g_sig_pipe[i], F_SETFD, fdfl | FD_CLOEXEC);
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_guest_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
+    (void)sigaction(SIGHUP, &sa, NULL);
+}
 
 struct cloak_sockaddr_vm {
     uint16_t svm_family;
@@ -234,6 +268,7 @@ static int drain_frame_to_fd(int sock, int out_fd, uint32_t len, uint8_t *chunk_
 
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
+    setup_signal_pipe();
 
     char prog_buf[512];
     int user_argc = 0;
@@ -319,23 +354,43 @@ int main(int argc, char **argv) {
     int stdin_eof = 0;
     int stdout_broken = 0;
     int stderr_broken = 0;
+    int signals_sent = 0;
 
     for (;;) {
-        struct pollfd pfds[2];
+        struct pollfd pfds[3];
         pfds[0].fd = sock;
         pfds[0].events = POLLIN;
         pfds[0].revents = 0;
         pfds[1].fd = stdin_eof ? -1 : STDIN_FILENO;
         pfds[1].events = POLLIN;
         pfds[1].revents = 0;
+        pfds[2].fd = g_sig_pipe[0];
+        pfds[2].events = POLLIN;
+        pfds[2].revents = 0;
 
-        int pr = poll(pfds, 2, -1);
+        int pr = poll(pfds, 3, -1);
         if (pr < 0) {
             if (errno == EINTR) continue;
             fprintf(stderr, "cloak-bridge: poll failed: %s\n", strerror(errno));
             free(io_buf);
             close(sock);
             return CLOAK_EXIT_BRIDGE_ERR;
+        }
+
+        if (g_sig_pipe[0] >= 0 && (pfds[2].revents & POLLIN)) {
+            uint8_t sig_bytes[16];
+            ssize_t sn = read(g_sig_pipe[0], sig_bytes, sizeof(sig_bytes));
+            for (ssize_t i = 0; i < sn; i++) {
+                uint32_t signo = (uint32_t)sig_bytes[i];
+                uint8_t payload[4];
+                put_u32_le(payload, signo);
+                signals_sent++;
+                if (send_frame(sock, MSG_SIGNAL, payload, 4) < 0 || signals_sent >= 2) {
+                    free(io_buf);
+                    close(sock);
+                    return (int)((128u + signo) & 0xffu);
+                }
+            }
         }
 
         if (!stdin_eof && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {

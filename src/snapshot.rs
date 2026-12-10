@@ -6,29 +6,24 @@
 //! can be rolled back or forked cleanly.
 
 use crate::bridge::WorkspaceMapping;
-use crate::error::{Result, CloakError};
+use crate::error::{CloakError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use unkernel_rs::{ExecOptions, RamSnapshot, Vm, VmSnapshot};
 
 /// Controls what state is captured before each command for `undo()`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SnapshotMode {
     /// Capture both full guest RAM (`RamSnapshot`) and `:cow` workspace overlays.
     /// Restores `/tmp`, guest RAM state, and `:cow` workspaces together via `kw_resume`.
+    #[default]
     FullRam,
     /// Capture only `:cow` workspace overlays (sub-millisecond capture, fast in-place restore).
     /// Restores `:cow` workspace files without rebooting or restoring guest RAM.
     WorkspaceFast,
     /// Disable automatic per-command snapshots (manual `snapshot()` still works).
     Manual,
-}
-
-impl Default for SnapshotMode {
-    fn default() -> Self {
-        Self::FullRam
-    }
 }
 
 /// Captured entry inside a `:cow` workspace overlay.

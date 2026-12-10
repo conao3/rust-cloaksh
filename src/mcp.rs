@@ -38,7 +38,11 @@ impl CloakMcpServer {
     }
 
     /// Run the MCP server over arbitrary buffered reader and writer (useful for tests).
-    pub fn run_with_io<R: BufRead, W: Write>(&mut self, mut reader: R, mut writer: W) -> Result<()> {
+    pub fn run_with_io<R: BufRead, W: Write>(
+        &mut self,
+        mut reader: R,
+        mut writer: W,
+    ) -> Result<()> {
         let mut line = String::new();
         loop {
             line.clear();

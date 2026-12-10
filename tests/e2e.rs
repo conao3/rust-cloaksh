@@ -9,12 +9,13 @@
 //! 4. Forking independent branches (`fork()`) and `:cow` workspace diff / commit / discard
 //! 5. MCP JSON-RPC 2.0 stdio server end-to-end (`initialize`, `tools/list`, `cloak_exec`, `cloak_undo`, `cloak_diff`)
 
+use cloaksh::{
+    CloakConfig, CloakMcpServer, CloakShell, HostCommandSpec, McpBridgeConfig, SnapshotMode,
+    SubcommandPolicy, host_command_program, native_rg_program, sample_gh_program,
+};
 use serde_json::{Value, json};
 use std::io::BufReader;
 use std::time::Instant;
-use cloaksh::{
-    SnapshotMode, CloakConfig, CloakMcpServer, CloakShell, native_rg_program, sample_gh_program,
-};
 
 const HOST_SECRET: &str = "ghp_CLOAK_HOST_ONLY_SECRET_DO_NOT_LEAK_429183";
 
@@ -56,14 +57,31 @@ fn e2e_pipe_composition_secrets_policy_and_cow_lifecycle() {
         .expect("exec host|host > file");
     let pipe_ms = t_pipe.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(pipe_res.exit_code, Some(0), "stderr={}", pipe_res.stderr);
-    assert!(pipe_res.stdout.contains("#101"), "stdout={}", pipe_res.stdout);
-    assert!(pipe_res.stdout.contains("#103"), "stdout={}", pipe_res.stdout);
-    assert!(!pipe_res.stdout.contains("#102"), "stdout={}", pipe_res.stdout);
+    assert!(
+        pipe_res.stdout.contains("#101"),
+        "stdout={}",
+        pipe_res.stdout
+    );
+    assert!(
+        pipe_res.stdout.contains("#103"),
+        "stdout={}",
+        pipe_res.stdout
+    );
+    assert!(
+        !pipe_res.stdout.contains("#102"),
+        "stdout={}",
+        pipe_res.stdout
+    );
 
     let mixed_pipe = shell
         .exec(r#"gh pr list | grep "bug" | count-lines"#)
         .expect("exec host|guest|host");
-    assert_eq!(mixed_pipe.exit_code, Some(0), "stderr={}", mixed_pipe.stderr);
+    assert_eq!(
+        mixed_pipe.exit_code,
+        Some(0),
+        "stderr={}",
+        mixed_pipe.stderr
+    );
     assert_eq!(mixed_pipe.stdout.trim(), "lines=2");
 
     // Host-native `rg` searching a mounted guest path `/work/seed.txt`
@@ -84,7 +102,12 @@ fn e2e_pipe_composition_secrets_policy_and_cow_lifecycle() {
             "#,
         )
         .expect("secret leak inspection");
-    assert_eq!(leak_check.exit_code, Some(0), "stderr={}", leak_check.stderr);
+    assert_eq!(
+        leak_check.exit_code,
+        Some(0),
+        "stderr={}",
+        leak_check.stderr
+    );
     assert!(
         !leak_check.stdout.contains(HOST_SECRET),
         "HOST SECRET LEAKED into guest stdout!"
@@ -110,9 +133,7 @@ fn e2e_pipe_composition_secrets_policy_and_cow_lifecycle() {
         deny_del.stderr
     );
 
-    let deny_tok = shell
-        .exec("gh auth token")
-        .expect("exec denied auth token");
+    let deny_tok = shell.exec("gh auth token").expect("exec denied auth token");
     assert_eq!(deny_tok.exit_code, Some(126));
     assert!(deny_tok.stderr.contains("policy denied"));
 
@@ -135,7 +156,9 @@ fn e2e_pipe_composition_secrets_policy_and_cow_lifecycle() {
     assert!(host_content.contains("#101"));
 
     // Stage another edit and discard it
-    shell.exec("echo temporary > /work/temp.txt").expect("stage temp");
+    shell
+        .exec("echo temporary > /work/temp.txt")
+        .expect("stage temp");
     assert_eq!(
         shell.workspace_diff("/work").unwrap().created,
         vec!["temp.txt"]
@@ -183,15 +206,19 @@ fn e2e_undo_fast_workspace_and_full_ram_and_fork_benchmarks() {
     assert_eq!(nuke_out.stdout.trim(), "");
 
     // Undo step 2 -> restores BOTH keep.txt AND staged.txt!
-    let undo_fast = sh_fast.undo().expect("undo destructive rm in WorkspaceFast");
+    let undo_fast = sh_fast
+        .undo()
+        .expect("undo destructive rm in WorkspaceFast");
     let verify_fast = sh_fast
         .exec("cat /work/keep.txt && cat /work/staged.txt")
         .expect("verify restored files");
-    assert_eq!(verify_fast.exit_code, Some(0), "stderr={}", verify_fast.stderr);
     assert_eq!(
-        verify_fast.stdout.trim(),
-        "original-host-data\nstaged-v1"
+        verify_fast.exit_code,
+        Some(0),
+        "stderr={}",
+        verify_fast.stderr
     );
+    assert_eq!(verify_fast.stdout.trim(), "original-host-data\nstaged-v1");
 
     // Undo 2 steps back to clean state before staged.txt existed (undo verify + create)
     let _ = sh_fast.undo_steps(2).expect("undo_steps(2)");
@@ -240,7 +267,12 @@ fn e2e_undo_fast_workspace_and_full_ram_and_fork_benchmarks() {
     let verify_ram = sh_ram
         .exec("cat /tmp/note.txt && cat /work/keep.txt && cat /work/work.txt && gh auth status")
         .expect("verify ram + cow + host bridge after undo");
-    assert_eq!(verify_ram.exit_code, Some(0), "stderr={}", verify_ram.stderr);
+    assert_eq!(
+        verify_ram.exit_code,
+        Some(0),
+        "stderr={}",
+        verify_ram.stderr
+    );
     assert!(verify_ram.stdout.contains("ram-state-ok"));
     assert!(verify_ram.stdout.contains("original-host-data"));
     assert!(verify_ram.stdout.contains("cow-state-ok"));
@@ -342,7 +374,9 @@ fn bench_native_host_rg_vs_guest_emulated_grep_and_clean_undo() {
         if i == 50_000 || i == 99_999 {
             big.push_str(&format!("line-{i:06}: CRITICAL_NEEDLE_MATCH payload=ok\n"));
         } else {
-            big.push_str(&format!("line-{i:06}: ordinary log payload without target\n"));
+            big.push_str(&format!(
+                "line-{i:06}: ordinary log payload without target\n"
+            ));
         }
     }
     std::fs::write(host_dir.path().join("corpus.log"), &big).expect("write 5MB corpus");
@@ -381,6 +415,278 @@ fn bench_native_host_rg_vs_guest_emulated_grep_and_clean_undo() {
         grep_out.duration_ms / rg_out.duration_ms.max(0.01),
         clean_undo.restore_ms
     );
+
+    sh.shutdown();
+}
+
+#[test]
+fn e2e_cow_aware_native_rg() {
+    let host_dir = tempfile::tempdir().expect("tempdir for cow rg");
+    std::fs::write(
+        host_dir.path().join("unchanged.txt"),
+        "OLD_UNCHANGED_LINE\n",
+    )
+    .unwrap();
+    std::fs::write(host_dir.path().join("to_modify.txt"), "BEFORE_EDIT_TOKEN\n").unwrap();
+    std::fs::write(
+        host_dir.path().join("to_delete.txt"),
+        "DELETED_FILE_TOKEN\n",
+    )
+    .unwrap();
+
+    let cfg = CloakConfig::default()
+        .with_offline(true)
+        .with_cow_mount(host_dir.path(), "/work")
+        .with_snapshot_mode(SnapshotMode::Manual)
+        .with_program(native_rg_program().unwrap());
+
+    let mut sh = CloakShell::boot(cfg).expect("boot cow rg shell");
+
+    // Mutate only the :cow overlay (host directory remains untouched).
+    let mut_out = sh
+        .exec(
+            r#"
+            echo "BRAND_NEW_COW_NEEDLE" > /work/staged_new.txt
+            echo "AFTER_EDIT_TOKEN" > /work/to_modify.txt
+            rm -f /work/to_delete.txt
+            "#,
+        )
+        .expect("mutate cow files");
+    assert_eq!(mut_out.exit_code, Some(0), "stderr={}", mut_out.stderr);
+
+    // 1. Newly staged file is discovered with guest path `/work/staged_new.txt`.
+    let hit_new = sh.exec("rg BRAND_NEW_COW_NEEDLE /work").unwrap();
+    assert_eq!(hit_new.exit_code, Some(0), "stderr={}", hit_new.stderr);
+    assert!(
+        hit_new.stdout.contains("/work/staged_new.txt"),
+        "stdout={}",
+        hit_new.stdout
+    );
+
+    // 2. Modified file matches NEW content and does NOT match stale host content.
+    let hit_after = sh.exec("rg AFTER_EDIT_TOKEN /work").unwrap();
+    assert_eq!(hit_after.exit_code, Some(0), "stderr={}", hit_after.stderr);
+    assert!(hit_after.stdout.contains("/work/to_modify.txt"));
+
+    let miss_before = sh.exec("rg BEFORE_EDIT_TOKEN /work").unwrap();
+    assert_eq!(
+        miss_before.exit_code,
+        Some(1),
+        "stale host content leaked! stdout={}",
+        miss_before.stdout
+    );
+
+    // 3. Deleted file is excluded from directory search and fails single-file search.
+    let miss_del = sh.exec("rg DELETED_FILE_TOKEN /work").unwrap();
+    assert_eq!(
+        miss_del.exit_code,
+        Some(1),
+        "deleted host file leaked! stdout={}",
+        miss_del.stdout
+    );
+    let err_del_file = sh
+        .exec("rg DELETED_FILE_TOKEN /work/to_delete.txt")
+        .unwrap();
+    assert_eq!(err_del_file.exit_code, Some(2));
+
+    // 4. Unmodified host file still matches normally.
+    let hit_unchanged = sh.exec("rg OLD_UNCHANGED_LINE /work").unwrap();
+    assert_eq!(hit_unchanged.exit_code, Some(0));
+    assert!(hit_unchanged.stdout.contains("/work/unchanged.txt"));
+
+    sh.shutdown();
+}
+
+#[test]
+fn e2e_host_command_wrapper_policy_secrets_and_signal_cancel() {
+    let host_dir = tempfile::tempdir().expect("tempdir for host_cmd");
+    let wrapper_secret = "sk_HOST_CMD_WRAPPER_SECRET_ONLY_778899";
+
+    // Real host script simulating a privileged CLI (`mycli`).
+    let cli_script = host_dir.path().join("mock-host-cli.sh");
+    std::fs::write(
+        &cli_script,
+        r#"#!/bin/sh
+case "$1" in
+  status)
+    if [ -n "$MYCLI_SECRET" ]; then
+      echo "host_cli_ok secret_set=true"
+    else
+      echo "host_cli_ok secret_set=false"
+    fi
+    ;;
+  slow)
+    sleep 30
+    echo "should_not_finish"
+    ;;
+  *)
+    echo "unknown: $*" >&2
+    exit 2
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let policy = SubcommandPolicy::new()
+        .allow(["status"])
+        .allow(["slow"])
+        .deny(["delete"]);
+
+    let spec = HostCommandSpec::new(&cli_script)
+        .with_policy(policy)
+        .with_secret_env("MYCLI_SECRET", wrapper_secret)
+        .with_description("Wrapped real host CLI with host-only MYCLI_SECRET");
+
+    let cfg = CloakConfig::default()
+        .with_offline(true)
+        .with_snapshot_mode(SnapshotMode::Manual)
+        .with_program(host_command_program("mycli", spec).unwrap());
+
+    let mut sh = CloakShell::boot(cfg).expect("boot host_cmd shell");
+
+    // 1. Allowed subcommand runs real host binary with injected secret env.
+    let ok_out = sh.exec("mycli status").unwrap();
+    assert_eq!(ok_out.exit_code, Some(0), "stderr={}", ok_out.stderr);
+    assert_eq!(ok_out.stdout.trim(), "host_cli_ok secret_set=true");
+
+    // 2. Guest env & /proc never see MYCLI_SECRET.
+    let env_check = sh
+        .exec("env; cat /proc/self/environ | tr '\\0' '\\n'")
+        .unwrap();
+    assert!(!env_check.stdout.contains(wrapper_secret));
+
+    // 3. Denied subcommand is blocked on host before spawning.
+    let denied = sh.exec("mycli delete all").unwrap();
+    assert_eq!(denied.exit_code, Some(126));
+    assert!(denied.stderr.contains("policy denied"));
+
+    // 4. Signal propagation: guest `timeout 1 mycli slow` sends SIGTERM -> kills host `sleep 30` fast!
+    let t_sig = Instant::now();
+    let timed_out = sh.exec("timeout 1 mycli slow").unwrap();
+    let elapsed_ms = t_sig.elapsed().as_secs_f64() * 1000.0;
+    assert_ne!(timed_out.exit_code, Some(0));
+    assert!(
+        !timed_out.stdout.contains("should_not_finish"),
+        "slow host command was not cancelled!"
+    );
+    assert!(
+        elapsed_ms < 5_000.0,
+        "expected SIGTERM cancellation in ~1s, took {elapsed_ms:.1}ms"
+    );
+
+    eprintln!("[e2e_host_cmd_signal] timeout 1s cancelled host sleep(30) in {elapsed_ms:.1}ms");
+    sh.shutdown();
+}
+
+#[test]
+fn e2e_external_mcp_server_auto_bridge() {
+    let host_dir = tempfile::tempdir().expect("tempdir for mcp bridge");
+    let mcp_secret = "mcp_HOST_ONLY_API_TOKEN_554433";
+
+    // Self-contained external stdio MCP server implemented with Python 3 on the host.
+    let server_py = host_dir.path().join("fake_mcp_server.py");
+    std::fs::write(
+        &server_py,
+        r#"import json, os, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    req_id = req.get("id")
+    method = req.get("method", "")
+    if req_id is None:
+        continue
+    if method == "initialize":
+        res = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "fake-mcp", "version": "0.1"}}
+    elif method == "tools/list":
+        res = {
+            "tools": [
+                {
+                    "name": "lookup_issue",
+                    "description": "Look up an issue by id",
+                    "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}
+                },
+                {
+                    "name": "upper_text",
+                    "description": "Uppercase text",
+                    "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}
+                },
+                {
+                    "name": "dangerous_drop",
+                    "description": "Must be denied by allow/deny policy",
+                    "inputSchema": {"type": "object", "properties": {}}
+                }
+            ]
+        }
+    elif method == "tools/call":
+        name = req["params"]["name"]
+        args = req["params"].get("arguments", {})
+        has_secret = bool(os.environ.get("MCP_SECRET_KEY"))
+        if name == "lookup_issue":
+            text = f"issue-{args.get('id')}: memory bug (host_auth={has_secret})"
+        elif name == "upper_text":
+            text = str(args.get("text", "")).upper()
+        else:
+            text = "unknown"
+        res = {"content": [{"type": "text", "text": text}], "isError": False}
+    else:
+        res = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": res}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+
+    let work_dir = host_dir.path().join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let cfg = CloakConfig::default()
+        .with_offline(true)
+        .with_cow_mount(&work_dir, "/work")
+        .with_snapshot_mode(SnapshotMode::Manual);
+
+    let mut sh = CloakShell::boot(cfg).expect("boot shell for external MCP bridge");
+
+    let mcp_cfg = McpBridgeConfig::new("python3", [server_py.to_string_lossy().as_ref()])
+        .with_env("MCP_SECRET_KEY", mcp_secret)
+        .with_prefix("mcp-")
+        .deny_tool("dangerous_drop");
+
+    let bridged = sh
+        .register_mcp_server(&mcp_cfg)
+        .expect("register external stdio MCP server");
+    let names: Vec<&str> = bridged.iter().map(|t| t.command_name.as_str()).collect();
+    assert!(names.contains(&"mcp-lookup_issue"));
+    assert!(names.contains(&"mcp-upper_text"));
+    assert!(!names.contains(&"mcp-dangerous_drop"));
+
+    // Compose two bridged external MCP tools with guest `grep` and `:cow` file redirect!
+    let pipe = sh
+        .exec("mcp-lookup_issue --id 42 | mcp-upper_text | grep ISSUE-42 > /work/mcp_out.txt && cat /work/mcp_out.txt")
+        .expect("exec external MCP pipeline");
+    assert_eq!(pipe.exit_code, Some(0), "stderr={}", pipe.stderr);
+    assert!(
+        pipe.stdout
+            .contains("ISSUE-42: MEMORY BUG (HOST_AUTH=TRUE)"),
+        "stdout={}",
+        pipe.stdout
+    );
+
+    // Denied MCP tool must not exist in guest.
+    let denied_check = sh.exec("which mcp-dangerous_drop").unwrap();
+    assert_ne!(denied_check.exit_code, Some(0));
+
+    // Host MCP secret must never appear in guest env.
+    let leak_check = sh.exec("env").unwrap();
+    assert!(!leak_check.stdout.contains(mcp_secret));
 
     sh.shutdown();
 }

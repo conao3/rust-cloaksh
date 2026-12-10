@@ -1,8 +1,8 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use std::io::{self, BufRead, Write};
 use cloaksh::{
-    SnapshotMode, CloakConfig, CloakMcpServer, CloakShell, native_rg_program, sample_gh_program,
+    CloakConfig, CloakMcpServer, CloakShell, SnapshotMode, native_rg_program, sample_gh_program,
 };
+use std::io::{self, BufRead, Write};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliSnapshotMode {
@@ -149,13 +149,21 @@ fn run_repl(cfg: CloakConfig) -> cloaksh::Result<()> {
             let diffs = shell.diff_all_workspaces()?;
             println!("{}", serde_json::to_string_pretty(&diffs)?);
         } else if let Some(rest) = trimmed.strip_prefix(":commit") {
-            let path = if rest.trim().is_empty() { "/work" } else { rest.trim() };
+            let path = if rest.trim().is_empty() {
+                "/work"
+            } else {
+                rest.trim()
+            };
             match shell.commit_workspace(path) {
                 Ok(diff) => println!("{}", serde_json::to_string_pretty(&diff)?),
                 Err(e) => eprintln!("[commit error] {e}"),
             }
         } else if let Some(rest) = trimmed.strip_prefix(":discard") {
-            let path = if rest.trim().is_empty() { "/work" } else { rest.trim() };
+            let path = if rest.trim().is_empty() {
+                "/work"
+            } else {
+                rest.trim()
+            };
             match shell.discard_workspace(path) {
                 Ok(()) => println!("[discard] reverted {path}"),
                 Err(e) => eprintln!("[discard error] {e}"),
