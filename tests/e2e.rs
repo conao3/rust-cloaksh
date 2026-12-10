@@ -428,6 +428,7 @@ fn e2e_cow_aware_native_rg() {
         "DELETED_FILE_TOKEN\n",
     )
     .unwrap();
+    std::fs::write(host_dir.path().join("b[1].txt"), "STALE_BRACKET_TOKEN\n").unwrap();
 
     let cfg = CloakConfig::default()
         .with_cow_mount(host_dir.path(), "/work")
@@ -442,6 +443,7 @@ fn e2e_cow_aware_native_rg() {
             r#"
             echo "BRAND_NEW_COW_NEEDLE" > /work/staged_new.txt
             echo "AFTER_EDIT_TOKEN" > /work/to_modify.txt
+            echo "FRESH_BRACKET_TOKEN" > '/work/b[1].txt'
             rm -f /work/to_delete.txt
             "#,
         )
@@ -487,6 +489,45 @@ fn e2e_cow_aware_native_rg() {
     let hit_unchanged = sh.exec("rg OLD_UNCHANGED_LINE /work").unwrap();
     assert_eq!(hit_unchanged.exit_code, Some(0));
     assert!(hit_unchanged.stdout.contains("/work/unchanged.txt"));
+
+    // 5. User `-g` glob cannot re-include deleted or modified host files.
+    let miss_del_glob = sh.exec("rg -g '*.txt' DELETED_FILE_TOKEN /work").unwrap();
+    assert_eq!(
+        miss_del_glob.exit_code,
+        Some(1),
+        "user -g re-included deleted file! stdout={}",
+        miss_del_glob.stdout
+    );
+
+    // 6. Staged file with glob metacharacters (`b[1].txt`) does not leak stale host content.
+    let miss_bracket = sh.exec("rg STALE_BRACKET_TOKEN /work").unwrap();
+    assert_eq!(
+        miss_bracket.exit_code,
+        Some(1),
+        "stale b[1].txt leaked! stdout={}",
+        miss_bracket.stdout
+    );
+    let hit_bracket = sh.exec("rg FRESH_BRACKET_TOKEN /work").unwrap();
+    assert_eq!(
+        hit_bracket.exit_code,
+        Some(0),
+        "stderr={}",
+        hit_bracket.stderr
+    );
+    assert!(
+        hit_bracket.stdout.contains("/work/b[1].txt"),
+        "stdout={}",
+        hit_bracket.stdout
+    );
+
+    // 7. Pathless `rg` with empty stdin inside a mounted cwd searches the :cow workspace.
+    let hit_cwd = sh.exec("cd /work && rg BRAND_NEW_COW_NEEDLE").unwrap();
+    assert_eq!(hit_cwd.exit_code, Some(0), "stderr={}", hit_cwd.stderr);
+    assert!(
+        hit_cwd.stdout.contains("/work/staged_new.txt"),
+        "stdout={}",
+        hit_cwd.stdout
+    );
 
     sh.shutdown();
 }

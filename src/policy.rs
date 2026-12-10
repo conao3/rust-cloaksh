@@ -11,7 +11,7 @@
 use crate::bridge::{HostContext, RegisteredProgram, ResolvedMountPath};
 use crate::error::Result;
 use std::collections::{BTreeMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -507,11 +507,21 @@ fn split_rg_args(args: &[String]) -> (Vec<String>, Vec<String>) {
 }
 
 fn run_cow_aware_rg(ctx: &mut HostContext<'_>) -> i32 {
-    let (base_args, path_args) = split_rg_args(ctx.args);
+    let (base_args, mut path_args) = split_rg_args(ctx.args);
 
-    // Case 1: Stdin pipeline (`gh pr list | rg "bug"`).
+    // Case 1: Pathless invocation. If stdin carries data (e.g. `gh pr list | rg "bug"`)
+    // or cwd is outside mounted workspaces, run piped `rg`. Otherwise treat cwd as the
+    // search target so `cd /work && rg PATTERN` searches the `:cow` workspace.
     if path_args.is_empty() {
-        return run_piped_rg(ctx, &base_args);
+        let mut stdin_bytes = Vec::new();
+        if let Err(e) = ctx.stdin.read_to_end(&mut stdin_bytes) {
+            let _ = writeln!(ctx.stderr, "cloaksh rg: read stdin failed: {e}");
+            return 2;
+        }
+        if !stdin_bytes.is_empty() || ctx.resolve_mount_path(ctx.cwd).is_none() {
+            return run_piped_rg(ctx, &base_args, &stdin_bytes);
+        }
+        path_args.push(ctx.cwd.to_string());
     }
 
     // Resolve all path arguments against mounted host workspaces.
@@ -670,7 +680,7 @@ fn run_cow_aware_rg(ctx: &mut HostContext<'_>) -> i32 {
         };
 
         if target.host_path.is_dir() {
-            let mut host_args = Vec::new();
+            let mut exclude_args = Vec::new();
             for p in diff
                 .deleted
                 .iter()
@@ -678,14 +688,23 @@ fn run_cow_aware_rg(ctx: &mut HostContext<'_>) -> i32 {
                 .chain(diff.created.iter())
             {
                 if let Some(sub) = strip_target_prefix(p, &target_prefix) {
-                    host_args.push("--glob".to_string());
-                    host_args.push(format!("!/{sub}"));
-                    host_args.push("--glob".to_string());
-                    host_args.push(format!("!/{sub}/**"));
+                    let esc = escape_rg_glob(sub);
+                    exclude_args.push("--glob".to_string());
+                    exclude_args.push(format!("!/{esc}"));
+                    exclude_args.push("--glob".to_string());
+                    exclude_args.push(format!("!/{esc}/**"));
                 }
             }
+            let mut host_args = Vec::with_capacity(base_args.len() + exclude_args.len() + 2);
             host_args.push("--with-filename".to_string());
-            host_args.extend(base_args.iter().cloned());
+            if let Some(dd_idx) = base_args.iter().position(|a| a == "--") {
+                host_args.extend(base_args[..dd_idx].iter().cloned());
+                host_args.extend(exclude_args);
+                host_args.extend(base_args[dd_idx..].iter().cloned());
+            } else {
+                host_args.extend(base_args.iter().cloned());
+                host_args.extend(exclude_args);
+            }
             host_args.push(".".to_string());
             match run_rg_capture(&host_args, Some(&target.host_path)) {
                 Ok((code, out, err)) => {
@@ -728,8 +747,9 @@ fn run_cow_aware_rg(ctx: &mut HostContext<'_>) -> i32 {
             } else {
                 overlay_tmp.path().join(&target.rel_path)
             };
-            let mut overlay_args = base_args.clone();
+            let mut overlay_args = Vec::with_capacity(base_args.len() + 2);
             overlay_args.push("--with-filename".to_string());
+            overlay_args.extend(base_args.iter().cloned());
             overlay_args.push(scan_root.to_string_lossy().into_owned());
             match run_rg_capture(&overlay_args, None) {
                 Ok((code, out, err)) => {
@@ -758,6 +778,17 @@ fn run_cow_aware_rg(ctx: &mut HostContext<'_>) -> i32 {
     } else {
         1
     }
+}
+
+fn escape_rg_glob(path: &str) -> String {
+    let mut escaped = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if matches!(ch, '[' | ']' | '{' | '}' | '*' | '?' | '\\' | '!') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
 }
 
 fn strip_target_prefix<'a>(rel: &'a str, target_prefix: &str) -> Option<&'a str> {
@@ -818,7 +849,7 @@ fn run_rg_capture(args: &[String], cwd: Option<&Path>) -> std::io::Result<(i32, 
     Ok((out.status.code().unwrap_or(2), out.stdout, out.stderr))
 }
 
-fn run_piped_rg(ctx: &mut HostContext<'_>, base_args: &[String]) -> i32 {
+fn run_piped_rg(ctx: &mut HostContext<'_>, base_args: &[String], stdin_bytes: &[u8]) -> i32 {
     let mut cmd = Command::new("rg");
     cmd.args(base_args);
     if let Some(host_cwd) = ctx.resolve_host_path(ctx.cwd)
@@ -833,7 +864,7 @@ fn run_piped_rg(ctx: &mut HostContext<'_>, base_args: &[String]) -> i32 {
     match cmd.spawn() {
         Ok(mut child) => {
             if let Some(mut child_stdin) = child.stdin.take() {
-                let _ = std::io::copy(ctx.stdin, &mut child_stdin);
+                let _ = child_stdin.write_all(stdin_bytes);
             }
             match child.wait_with_output() {
                 Ok(output) => {
@@ -853,11 +884,7 @@ fn run_piped_rg(ctx: &mut HostContext<'_>, base_args: &[String]) -> i32 {
                 let _ = writeln!(ctx.stderr, "rg: missing pattern");
                 return 2;
             };
-            let mut input = String::new();
-            if let Err(e) = ctx.stdin.read_to_string(&mut input) {
-                let _ = writeln!(ctx.stderr, "rg: read stdin failed: {e}");
-                return 2;
-            }
+            let input = String::from_utf8_lossy(stdin_bytes);
             let mut matched = false;
             for line in input.lines() {
                 if line.contains(pattern.as_str()) {
@@ -925,5 +952,12 @@ mod tests {
         );
         assert!(debug_str.contains("GH_TOKEN"));
         assert!(debug_str.contains("<redacted>"));
+    }
+
+    #[test]
+    fn escape_rg_glob_escapes_metacharacters() {
+        assert_eq!(escape_rg_glob("b[1].txt"), r"b\[1\].txt");
+        assert_eq!(escape_rg_glob("dir/{a,b}*?!\\c"), r"dir/\{a,b\}\*\?\!\\c");
+        assert_eq!(escape_rg_glob("plain/file.rs"), "plain/file.rs");
     }
 }
