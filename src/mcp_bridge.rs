@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 const MCP_CLIENT_PROTOCOL: &str = "2024-11-05";
 
 /// Configuration for bridging an external stdio MCP server into guest `/usr/bin` commands.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct McpBridgeConfig {
     /// Host executable to launch (e.g. `"npx"`, `"uvx"`, `"python3"`, or a binary path).
     pub command: String,
@@ -38,6 +38,24 @@ pub struct McpBridgeConfig {
     pub allow_tools: Vec<String>,
     /// Explicit denylist of MCP tool names (always takes precedence over `allow_tools`).
     pub deny_tools: Vec<String>,
+}
+
+impl std::fmt::Debug for McpBridgeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_env: BTreeMap<&str, &str> = self
+            .env
+            .keys()
+            .map(|k| (k.as_str(), "<redacted>"))
+            .collect();
+        f.debug_struct("McpBridgeConfig")
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env", &redacted_env)
+            .field("prefix", &self.prefix)
+            .field("allow_tools", &self.allow_tools)
+            .field("deny_tools", &self.deny_tools)
+            .finish()
+    }
 }
 
 impl McpBridgeConfig {
@@ -452,5 +470,18 @@ mod tests {
         assert_eq!(parse_scalar_or_json("true"), json!(true));
         assert_eq!(parse_scalar_or_json("hello"), json!("hello"));
         assert_eq!(parse_scalar_or_json(r#"["a","b"]"#), json!(["a", "b"]));
+    }
+
+    #[test]
+    fn mcp_bridge_config_debug_redacts_env() {
+        let secret = "sk_mcp_super_secret_98765";
+        let cfg = McpBridgeConfig::new("python3", ["server.py"]).with_env("API_KEY", secret);
+        let debug_str = format!("{cfg:?}");
+        assert!(
+            !debug_str.contains(secret),
+            "Debug output leaked env secret: {debug_str}"
+        );
+        assert!(debug_str.contains("API_KEY"));
+        assert!(debug_str.contains("<redacted>"));
     }
 }
