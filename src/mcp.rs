@@ -38,11 +38,15 @@ impl CloakMcpServer {
     }
 
     /// Run the MCP server over arbitrary buffered reader and writer (useful for tests).
-    pub fn run_with_io<R: BufRead, W: Write>(
-        &mut self,
-        mut reader: R,
-        mut writer: W,
-    ) -> Result<()> {
+    pub fn run_with_io<R: BufRead, W: Write>(&mut self, reader: R, writer: W) -> Result<()> {
+        let result = self.serve(reader, writer);
+        if let Some(mut sh) = self.shell.take() {
+            sh.shutdown();
+        }
+        result
+    }
+
+    fn serve<R: BufRead, W: Write>(&mut self, mut reader: R, mut writer: W) -> Result<()> {
         let mut line = String::new();
         loop {
             line.clear();
@@ -71,9 +75,6 @@ impl CloakMcpServer {
                 writeln!(writer, "{resp}")?;
                 writer.flush()?;
             }
-        }
-        if let Some(mut sh) = self.shell.take() {
-            sh.shutdown();
         }
         Ok(())
     }
@@ -139,14 +140,11 @@ impl CloakMcpServer {
     }
 
     fn call_tool(&mut self, name: &str, args: &Value) -> std::result::Result<Value, String> {
+        let call = ToolCall::parse(name, args)?;
         let shell = self.ensure_shell().map_err(|e| e.to_string())?;
-        match name {
-            "cloak_exec" => {
-                let cmd = args
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing required argument 'command'".to_string())?;
-                let out = shell.exec(cmd).map_err(|e| e.to_string())?;
+        match call {
+            ToolCall::Exec(command) => {
+                let out = shell.exec(command).map_err(|e| e.to_string())?;
                 Ok(json!({
                     "stdout": out.stdout,
                     "stderr": out.stderr,
@@ -157,21 +155,15 @@ impl CloakMcpServer {
                     "snapshot_ms": out.snapshot_ms,
                 }))
             }
-            "cloak_undo" => {
-                let steps = args.get("steps").and_then(Value::as_u64).unwrap_or(1) as usize;
+            ToolCall::Undo(steps) => {
                 let report = shell.undo_steps(steps).map_err(|e| e.to_string())?;
                 serde_json::to_value(&report).map_err(|e| e.to_string())
             }
-            "cloak_snapshot" => {
-                let label = args.get("label").and_then(Value::as_str);
+            ToolCall::Snapshot(label) => {
                 let snap = shell.snapshot(label).map_err(|e| e.to_string())?;
                 serde_json::to_value(snap.summary()).map_err(|e| e.to_string())
             }
-            "cloak_restore" => {
-                let label = args
-                    .get("label")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing required argument 'label'".to_string())?;
+            ToolCall::Restore(label) => {
                 let snap = shell
                     .get_named_snapshot(label)
                     .cloned()
@@ -179,36 +171,24 @@ impl CloakMcpServer {
                 let report = shell.restore_snapshot(&snap).map_err(|e| e.to_string())?;
                 serde_json::to_value(&report).map_err(|e| e.to_string())
             }
-            "cloak_history" => {
-                let history = shell.history();
-                serde_json::to_value(&history).map_err(|e| e.to_string())
+            ToolCall::History => serde_json::to_value(shell.history()).map_err(|e| e.to_string()),
+            ToolCall::Diff(Some(path)) => {
+                let diff = shell.workspace_diff(path).map_err(|e| e.to_string())?;
+                serde_json::to_value(&diff).map_err(|e| e.to_string())
             }
-            "cloak_diff" => {
-                if let Some(path) = args.get("guest_path").and_then(Value::as_str) {
-                    let diff = shell.workspace_diff(path).map_err(|e| e.to_string())?;
-                    serde_json::to_value(&diff).map_err(|e| e.to_string())
-                } else {
-                    let diffs = shell.diff_all_workspaces().map_err(|e| e.to_string())?;
-                    serde_json::to_value(&diffs).map_err(|e| e.to_string())
-                }
+            ToolCall::Diff(None) => {
+                let diffs = shell.diff_all_workspaces().map_err(|e| e.to_string())?;
+                serde_json::to_value(&diffs).map_err(|e| e.to_string())
             }
-            "cloak_commit" => {
-                let path = args
-                    .get("guest_path")
-                    .and_then(Value::as_str)
-                    .unwrap_or("/work");
+            ToolCall::Commit(path) => {
                 let diff = shell.commit_workspace(path).map_err(|e| e.to_string())?;
                 serde_json::to_value(&diff).map_err(|e| e.to_string())
             }
-            "cloak_discard" => {
-                let path = args
-                    .get("guest_path")
-                    .and_then(Value::as_str)
-                    .unwrap_or("/work");
+            ToolCall::Discard(path) => {
                 shell.discard_workspace(path).map_err(|e| e.to_string())?;
                 Ok(json!({ "discarded": path }))
             }
-            "cloak_programs" => {
+            ToolCall::Programs => {
                 let progs: Vec<Value> = shell
                     .registered_programs()
                     .into_iter()
@@ -222,8 +202,76 @@ impl CloakMcpServer {
                     .collect();
                 Ok(json!({ "programs": progs }))
             }
-            _ => Err(format!("unknown tool {name:?}")),
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ToolCall<'a> {
+    Exec(&'a str),
+    Undo(usize),
+    Snapshot(Option<&'a str>),
+    Restore(&'a str),
+    History,
+    Diff(Option<&'a str>),
+    Commit(&'a str),
+    Discard(&'a str),
+    Programs,
+}
+
+impl<'a> ToolCall<'a> {
+    fn parse(name: &str, args: &'a Value) -> std::result::Result<Self, String> {
+        let field = match name {
+            "cloak_exec" => Some("command"),
+            "cloak_undo" => Some("steps"),
+            "cloak_snapshot" | "cloak_restore" => Some("label"),
+            "cloak_diff" | "cloak_commit" | "cloak_discard" => Some("guest_path"),
+            "cloak_history" | "cloak_programs" => None,
+            _ => return Err("unknown tool; see tools/list".into()),
+        };
+        let args = args
+            .as_object()
+            .ok_or_else(|| "tool arguments must be an object".to_string())?;
+        if args.keys().any(|key| Some(key.as_str()) != field) {
+            return Err(match field {
+                Some(field) => format!("unexpected argument; only '{field}' is accepted"),
+                None => "this tool does not accept arguments".to_string(),
+            });
+        }
+        let string_opt = |key| {
+            args.get(key)
+                .map(|value| {
+                    value
+                        .as_str()
+                        .ok_or_else(|| format!("'{key}' must be a string"))
+                })
+                .transpose()
+        };
+        let string_req =
+            |key| string_opt(key)?.ok_or_else(|| format!("missing required argument '{key}'"));
+        Ok(match name {
+            "cloak_exec" => Self::Exec(string_req("command")?),
+            "cloak_undo" => {
+                let steps = if let Some(value) = args.get("steps") {
+                    value
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| "'steps' must be a positive integer in range".to_string())?
+                } else {
+                    1
+                };
+                Self::Undo(steps)
+            }
+            "cloak_snapshot" => Self::Snapshot(string_opt("label")?),
+            "cloak_restore" => Self::Restore(string_req("label")?),
+            "cloak_history" => Self::History,
+            "cloak_diff" => Self::Diff(string_opt("guest_path")?),
+            "cloak_commit" => Self::Commit(string_opt("guest_path")?.unwrap_or("/work")),
+            "cloak_discard" => Self::Discard(string_opt("guest_path")?.unwrap_or("/work")),
+            "cloak_programs" => Self::Programs,
+            _ => unreachable!("tool name was checked above"),
+        })
     }
 }
 
@@ -233,7 +281,7 @@ fn tool_definitions() -> Value {
             "name": "cloak_exec",
             "description": "Execute a Linux shell command inside the sandboxed cloaksh VM. Host-bridged commands in /usr/bin execute on the host without exposing secrets to the guest, and compose with standard Linux pipes and redirects. Captures an automatic pre-command snapshot for cloak_undo.",
             "inputSchema": {
-                "type": "object",
+                "type": "object", "additionalProperties": false,
                 "properties": {
                     "command": { "type": "string", "description": "Shell command passed to `sh -c`" }
                 },
@@ -244,7 +292,7 @@ fn tool_definitions() -> Value {
             "name": "cloak_undo",
             "description": "Roll back the last N commands by restoring the snapshot captured prior to them.",
             "inputSchema": {
-                "type": "object",
+                "type": "object", "additionalProperties": false,
                 "properties": {
                     "steps": { "type": "integer", "minimum": 1, "default": 1 }
                 }
@@ -254,7 +302,7 @@ fn tool_definitions() -> Value {
             "name": "cloak_snapshot",
             "description": "Capture an explicit named snapshot of guest RAM and :cow workspaces.",
             "inputSchema": {
-                "type": "object",
+                "type": "object", "additionalProperties": false,
                 "properties": {
                     "label": { "type": "string", "description": "Checkpoint name" }
                 }
@@ -264,7 +312,7 @@ fn tool_definitions() -> Value {
             "name": "cloak_restore",
             "description": "Restore a previously captured named snapshot.",
             "inputSchema": {
-                "type": "object",
+                "type": "object", "additionalProperties": false,
                 "properties": {
                     "label": { "type": "string" }
                 },
@@ -274,13 +322,13 @@ fn tool_definitions() -> Value {
         {
             "name": "cloak_history",
             "description": "List snapshots in the undo history stack.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
         },
         {
             "name": "cloak_diff",
             "description": "Show pending created/modified/deleted files in :cow workspaces.",
             "inputSchema": {
-                "type": "object",
+                "type": "object", "additionalProperties": false,
                 "properties": {
                     "guest_path": { "type": "string", "description": "Optional guest mount path (e.g. '/work')" }
                 }
@@ -290,7 +338,7 @@ fn tool_definitions() -> Value {
             "name": "cloak_commit",
             "description": "Commit staged :cow edits back to the host directory.",
             "inputSchema": {
-                "type": "object",
+                "type": "object", "additionalProperties": false,
                 "properties": {
                     "guest_path": { "type": "string", "default": "/work" }
                 }
@@ -300,7 +348,7 @@ fn tool_definitions() -> Value {
             "name": "cloak_discard",
             "description": "Discard all staged :cow edits in a workspace mount.",
             "inputSchema": {
-                "type": "object",
+                "type": "object", "additionalProperties": false,
                 "properties": {
                     "guest_path": { "type": "string", "default": "/work" }
                 }
@@ -309,7 +357,102 @@ fn tool_definitions() -> Value {
         {
             "name": "cloak_programs",
             "description": "List host-bridged commands available inside the guest.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
         }
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_optional_arguments_keep_documented_defaults() {
+        let empty = json!({});
+        assert_eq!(ToolCall::parse("cloak_undo", &empty), Ok(ToolCall::Undo(1)));
+        assert_eq!(
+            ToolCall::parse("cloak_commit", &empty),
+            Ok(ToolCall::Commit("/work"))
+        );
+        assert_eq!(
+            ToolCall::parse("cloak_discard", &empty),
+            Ok(ToolCall::Discard("/work"))
+        );
+        assert_eq!(
+            ToolCall::parse("cloak_diff", &empty),
+            Ok(ToolCall::Diff(None))
+        );
+        let args = json!({"guest_path": "/other work"});
+        assert_eq!(
+            ToolCall::parse("cloak_commit", &args),
+            Ok(ToolCall::Commit("/other work"))
+        );
+    }
+
+    #[test]
+    fn invalid_tool_requests_return_errors_without_booting_the_vm() {
+        let requests = [
+            (
+                "cloak_undo",
+                json!({"steps": "5"}),
+                "'steps' must be a positive integer",
+            ),
+            (
+                "cloak_undo",
+                json!({"steps": 0}),
+                "'steps' must be a positive integer",
+            ),
+            (
+                "cloak_undo",
+                json!({"steps": -1}),
+                "'steps' must be a positive integer",
+            ),
+            (
+                "cloak_undo",
+                json!({"steps": 1.5}),
+                "'steps' must be a positive integer",
+            ),
+            ("cloak_undo", json!({"step": 2}), "unexpected argument"),
+            (
+                "cloak_commit",
+                json!({"guest_path": null}),
+                "'guest_path' must be a string",
+            ),
+            (
+                "cloak_discard",
+                json!({"guest_path": false}),
+                "'guest_path' must be a string",
+            ),
+            (
+                "cloak_discard",
+                json!({"path": "/elsewhere"}),
+                "unexpected argument",
+            ),
+            (
+                "cloak_snapshot",
+                json!(null),
+                "tool arguments must be an object",
+            ),
+            (
+                "cloak_exec",
+                json!({}),
+                "missing required argument 'command'",
+            ),
+            ("unknown", json!({}), "unknown tool"),
+        ];
+        let mut server = CloakMcpServer::new(CloakConfig::default().with_offline(true));
+        for (name, args, expected) in requests {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "id": 1,
+                "params": { "name": name, "arguments": args }
+            });
+            let response = server.handle_request(&req).unwrap();
+            assert_eq!(response["result"]["isError"], true);
+            let message = response["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(message.starts_with(expected), "{name}: {message}");
+            assert!(server.shell.is_none());
+        }
+    }
 }

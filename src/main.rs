@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use cloaksh::{
     CloakConfig, CloakMcpServer, CloakShell, SnapshotMode, native_rg_program, sample_gh_program,
 };
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliSnapshotMode {
@@ -85,115 +85,240 @@ fn build_config(cli: &Cli) -> cloaksh::Result<CloakConfig> {
 
 fn main() {
     let cli = Cli::parse();
-    if let Err(err) = run(cli) {
-        eprintln!("cloaksh error: {err}");
-        std::process::exit(1);
+    let code = match run(cli) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("cloaksh error: {err}");
+            1
+        }
+    };
+    if code != 0 {
+        std::process::exit(code);
     }
 }
 
-fn run(cli: Cli) -> cloaksh::Result<()> {
+fn run(cli: Cli) -> cloaksh::Result<i32> {
     let cfg = build_config(&cli)?;
     match cli.command {
         Commands::Exec { show_diff, cmd } => {
             let cmd_str = cmd.join(" ");
             let mut shell = CloakShell::boot(cfg)?;
             let out = shell.exec(&cmd_str)?;
-            io::stdout().write_all(&out.stdout_bytes)?;
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(&out.stdout_bytes)?;
+            stdout.flush()?;
             io::stderr().write_all(&out.stderr_bytes)?;
             if show_diff {
                 let diffs = shell.diff_all_workspaces()?;
                 eprintln!("{}", serde_json::to_string_pretty(&diffs)?);
             }
-            let code = out.exit_code.unwrap_or(1);
-            shell.shutdown();
-            if code != 0 {
-                std::process::exit(code);
-            }
-            Ok(())
+            Ok(process_exit_code(out.exit_code, out.signal))
         }
-        Commands::Repl => run_repl(cfg),
+        Commands::Repl => run_repl(cfg).map(|()| 0),
         Commands::Mcp => {
             let mut server = CloakMcpServer::new(cfg);
-            server.run_stdio()
+            server.run_stdio().map(|()| 0)
         }
+    }
+}
+
+fn process_exit_code(exit_code: Option<i32>, signal: Option<i32>) -> i32 {
+    signal
+        .filter(|sig| (1..=127).contains(sig))
+        .map(|sig| 128 + sig)
+        .or(exit_code)
+        .unwrap_or(1)
+}
+
+const REPL_HELP: &str = "\
+:help                  Show this help
+:undo [n]              Restore the state before the last n commands (default: 1)
+:diff                  List staged :cow changes
+:commit [path]         Apply staged changes to the host (default: /work)
+:discard [path]        Discard staged changes (default: /work)
+:history               List undo snapshots
+:programs              List registered host programs
+:quit, :exit           Exit the REPL";
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReplInput<'a> {
+    Empty,
+    Help,
+    Undo(usize),
+    Diff,
+    Commit(&'a str),
+    Discard(&'a str),
+    History,
+    Programs,
+    Quit,
+    Exec(&'a str),
+}
+
+fn parse_repl_input(line: &str) -> Result<ReplInput<'_>, &'static str> {
+    let input = line.trim();
+    if input.is_empty() {
+        return Ok(ReplInput::Empty);
+    }
+
+    let (command, args) = input
+        .split_once(char::is_whitespace)
+        .map_or((input, ""), |(command, args)| (command, args.trim()));
+    let path = if args.is_empty() { "/work" } else { args };
+
+    match command {
+        ":undo" => {
+            let steps = if args.is_empty() {
+                1
+            } else {
+                args.parse()
+                    .map_err(|_| "usage: :undo [positive integer]")?
+            };
+            if steps == 0 {
+                return Err("usage: :undo [positive integer]");
+            }
+            Ok(ReplInput::Undo(steps))
+        }
+        ":commit" => Ok(ReplInput::Commit(path)),
+        ":discard" => Ok(ReplInput::Discard(path)),
+        ":help" if args.is_empty() => Ok(ReplInput::Help),
+        ":diff" if args.is_empty() => Ok(ReplInput::Diff),
+        ":history" if args.is_empty() => Ok(ReplInput::History),
+        ":programs" if args.is_empty() => Ok(ReplInput::Programs),
+        ":quit" | ":exit" if args.is_empty() => Ok(ReplInput::Quit),
+        ":help" | ":diff" | ":history" | ":programs" | ":quit" | ":exit" => {
+            Err("this REPL command does not accept arguments; see :help")
+        }
+        // The guest shell owns shell syntax. Preserve its input verbatim.
+        _ => Ok(ReplInput::Exec(line)),
     }
 }
 
 fn run_repl(cfg: CloakConfig) -> cloaksh::Result<()> {
     let mut shell = CloakShell::boot(cfg)?;
-    eprintln!(
-        "cloaksh ready. Commands: :undo [n], :diff, :commit [path], :discard [path], :history, :programs, :quit"
-    );
     let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    for line_res in stdin.lock().lines() {
-        print!("cloaksh> ");
-        stdout.flush()?;
-        let line = line_res?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+    let stdout = io::stdout();
+    let interactive = stdin.is_terminal() && stdout.is_terminal();
+    let mut lines = stdin.lock().lines();
+    let mut stdout = stdout.lock();
+    if interactive {
+        eprintln!("cloaksh ready. Type :help for built-in commands.");
+    }
+    loop {
+        if interactive {
+            write!(stdout, "cloaksh> ")?;
+            stdout.flush()?;
         }
-        if trimmed == ":quit" || trimmed == ":exit" {
+        let Some(line) = lines.next().transpose()? else {
             break;
-        } else if let Some(rest) = trimmed.strip_prefix(":undo") {
-            let steps: usize = rest.trim().parse().unwrap_or(1);
-            match shell.undo_steps(steps) {
-                Ok(rep) => println!(
+        };
+        let input = match parse_repl_input(&line) {
+            Ok(input) => input,
+            Err(err) => {
+                eprintln!("[repl error] {err}");
+                continue;
+            }
+        };
+        match input {
+            ReplInput::Empty => {}
+            ReplInput::Help => writeln!(stdout, "{REPL_HELP}")?,
+            ReplInput::Undo(steps) => match shell.undo_steps(steps) {
+                Ok(rep) => writeln!(
+                    stdout,
                     "[undo] restored snapshot #{} in {:.2} ms (ram={})",
                     rep.snapshot_id, rep.restore_ms, rep.ram_restored
-                ),
+                )?,
                 Err(e) => eprintln!("[undo error] {e}"),
-            }
-        } else if trimmed == ":diff" {
-            let diffs = shell.diff_all_workspaces()?;
-            println!("{}", serde_json::to_string_pretty(&diffs)?);
-        } else if let Some(rest) = trimmed.strip_prefix(":commit") {
-            let path = if rest.trim().is_empty() {
-                "/work"
-            } else {
-                rest.trim()
-            };
-            match shell.commit_workspace(path) {
-                Ok(diff) => println!("{}", serde_json::to_string_pretty(&diff)?),
+            },
+            ReplInput::Diff => match shell.diff_all_workspaces() {
+                Ok(diffs) => writeln!(stdout, "{}", serde_json::to_string_pretty(&diffs)?)?,
+                Err(e) => eprintln!("[diff error] {e}"),
+            },
+            ReplInput::Commit(path) => match shell.commit_workspace(path) {
+                Ok(diff) => writeln!(stdout, "{}", serde_json::to_string_pretty(&diff)?)?,
                 Err(e) => eprintln!("[commit error] {e}"),
-            }
-        } else if let Some(rest) = trimmed.strip_prefix(":discard") {
-            let path = if rest.trim().is_empty() {
-                "/work"
-            } else {
-                rest.trim()
-            };
-            match shell.discard_workspace(path) {
-                Ok(()) => println!("[discard] reverted {path}"),
+            },
+            ReplInput::Discard(path) => match shell.discard_workspace(path) {
+                Ok(()) => writeln!(stdout, "[discard] reverted {path}")?,
                 Err(e) => eprintln!("[discard error] {e}"),
+            },
+            ReplInput::History => {
+                writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::to_string_pretty(&shell.history())?
+                )?;
             }
-        } else if trimmed == ":history" {
-            println!("{}", serde_json::to_string_pretty(&shell.history())?);
-        } else if trimmed == ":programs" {
-            for p in shell.registered_programs() {
-                println!(
-                    "{}\t{}\t{}",
-                    p.name,
-                    p.guest_path,
-                    p.description.unwrap_or_default()
-                );
+            ReplInput::Programs => {
+                for p in shell.registered_programs() {
+                    writeln!(
+                        stdout,
+                        "{}\t{}\t{}",
+                        p.name,
+                        p.guest_path,
+                        p.description.unwrap_or_default()
+                    )?;
+                }
             }
-        } else {
-            match shell.exec(trimmed) {
+            ReplInput::Quit => break,
+            ReplInput::Exec(command) => match shell.exec(command) {
                 Ok(out) => {
                     stdout.write_all(&out.stdout_bytes)?;
                     io::stderr().write_all(&out.stderr_bytes)?;
-                    if let Some(code) = out.exit_code
+                    if let Some(signal) = out.signal {
+                        eprintln!("[signal {signal}]");
+                    } else if let Some(code) = out.exit_code
                         && code != 0
                     {
                         eprintln!("[exit {code}]");
                     }
                 }
                 Err(e) => eprintln!("[exec error] {e}"),
-            }
+            },
+        }
+        stdout.flush()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repl_parses_exact_builtins_without_touching_shell_input() {
+        assert_eq!(parse_repl_input("  :help  "), Ok(ReplInput::Help));
+        assert_eq!(parse_repl_input("\t:undo\t2\t"), Ok(ReplInput::Undo(2)));
+        assert_eq!(parse_repl_input(":undo"), Ok(ReplInput::Undo(1)));
+        assert_eq!(parse_repl_input(":commit"), Ok(ReplInput::Commit("/work")));
+        assert_eq!(
+            parse_repl_input(":discard /my work"),
+            Ok(ReplInput::Discard("/my work"))
+        );
+        for line in [":undo2", ":commitment", ":discarded", " :; printf 'a b'  "] {
+            assert_eq!(parse_repl_input(line), Ok(ReplInput::Exec(line)));
         }
     }
-    shell.shutdown();
-    Ok(())
+
+    #[test]
+    fn malformed_builtins_are_not_executed() {
+        for line in [
+            ":undo 0",
+            ":undo -1",
+            ":undo bad",
+            ":undo 1 2",
+            ":undo 18446744073709551616",
+            ":diff /work",
+            ":quit extra",
+        ] {
+            assert!(parse_repl_input(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn process_exit_status_distinguishes_nonzero_exits_and_signals() {
+        assert_eq!(process_exit_code(Some(0), None), 0);
+        assert_eq!(process_exit_code(Some(7), None), 7);
+        assert_eq!(process_exit_code(None, Some(15)), 143);
+        assert_eq!(process_exit_code(None, None), 1);
+    }
 }

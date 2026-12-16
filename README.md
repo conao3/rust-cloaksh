@@ -139,14 +139,26 @@ let mut branch = shell.fork()?;
 # Single command execution with :cow workspace
 cloaksh -m ./repo:/work:cow exec --show-diff -- 'gh pr list | rg "bug" > /work/bugs.txt'
 
-# Interactive REPL (:undo, :diff, :commit, :discard, :history, :programs)
+# Interactive REPL (type :help for commands)
 cloaksh -m ./repo:/work:cow repl
 
 # JSON-RPC 2.0 MCP server over stdio
 cloaksh -m ./repo:/work:cow mcp
 ```
 
+The REPL shows its prompt only when both stdin and stdout are terminals.
+Built-in commands use exact names; `:undo` defaults to one step, but rejects
+zero or malformed counts rather than undoing anything. Use `:diff` to review
+staged changes before `:commit` writes them back to the host.
+
+`exec` forwards the guest's exit status. If the command was terminated by a
+signal, it returns 128 plus the signal number.
+
 ### MCP Tools
+
+Tool calls validate arguments before starting the VM. Omitted optional
+arguments use their documented defaults; unexpected argument names and
+values of the wrong type are rejected rather than treated as defaults.
 
 - `cloak_exec`: Run a shell command with automatic pre-command snapshot capture
 - `cloak_undo`: Roll back `steps` commands

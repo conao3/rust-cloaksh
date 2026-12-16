@@ -9,7 +9,7 @@ clippy:
 	cargo clippy --all-targets -- -D warnings
 
 test:
-	cargo test --lib
+	cargo test --lib --bins
 
 test-e2e:
 	cargo test --release --test e2e -- --nocapture --test-threads=1
