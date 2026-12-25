@@ -15,6 +15,7 @@
 
 use crate::bridge::{CancellationToken, HostContext, RegisteredProgram};
 use crate::error::{CloakError, Result};
+use crate::policy::{isolate_process_group, kill_child_process_group};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
@@ -100,7 +101,8 @@ impl McpBridgeConfig {
     }
 }
 
-type PendingMap = HashMap<u64, SyncSender<Result<Value>>>;
+/// Requests awaiting a reply, or `None` once the server has closed its stdout.
+type PendingMap = Option<HashMap<u64, SyncSender<Result<Value>>>>;
 
 struct McpTransport {
     child: Mutex<Child>,
@@ -120,6 +122,7 @@ impl McpTransport {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        isolate_process_group(&mut cmd);
         let mut child = cmd.spawn().map_err(|e| {
             CloakError::Vm(format!(
                 "failed to spawn external MCP server {:?}: {e}",
@@ -136,7 +139,7 @@ impl McpTransport {
             .ok_or_else(|| CloakError::Protocol("MCP server missing stdout pipe".into()))?;
 
         let stdin_arc = Arc::new(Mutex::new(stdin));
-        let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(Some(HashMap::new())));
 
         let reader_stdin = Arc::clone(&stdin_arc);
         let reader_pending = Arc::clone(&pending);
@@ -144,24 +147,20 @@ impl McpTransport {
             .name("cloaksh-mcp-reader".into())
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
-                let mut line = String::new();
+                let mut line = Vec::new();
                 loop {
                     line.clear();
-                    let n = reader.read_line(&mut line).unwrap_or_default();
+                    let n = reader.read_until(b'\n', &mut line).unwrap_or_default();
                     if n == 0 {
-                        let mut map = reader_pending.lock().unwrap();
-                        for (_, tx) in map.drain() {
-                            let _ = tx.send(Err(CloakError::Protocol(
-                                "external MCP server closed stdout before replying".into(),
-                            )));
-                        }
+                        // Dropping the senders wakes every waiting request.
+                        reader_pending.lock().unwrap().take();
                         break;
                     }
-                    let trimmed = line.trim();
+                    let trimmed = line.trim_ascii();
                     if trimmed.is_empty() {
                         continue;
                     }
-                    let msg: Value = match serde_json::from_str(trimmed) {
+                    let msg: Value = match serde_json::from_slice(trimmed) {
                         Ok(v) => v,
                         Err(_) => continue, // Ignore non-JSON log lines if any.
                     };
@@ -187,7 +186,11 @@ impl McpTransport {
                     }
 
                     if let Some(id) = msg.get("id").and_then(Value::as_u64) {
-                        let tx = reader_pending.lock().unwrap().remove(&id);
+                        let tx = reader_pending
+                            .lock()
+                            .unwrap()
+                            .as_mut()
+                            .and_then(|map| map.remove(&id));
                         if let Some(tx) = tx {
                             let res = if let Some(err) = msg.get("error") {
                                 Err(CloakError::Protocol(format!("MCP error: {err}")))
@@ -219,7 +222,10 @@ impl McpTransport {
     ) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::sync_channel(1);
-        self.pending.lock().unwrap().insert(id, tx);
+        match self.pending.lock().unwrap().as_mut() {
+            Some(map) => map.insert(id, tx),
+            None => return Err(server_closed(method)),
+        };
 
         let payload = json!({
             "jsonrpc": "2.0",
@@ -233,7 +239,7 @@ impl McpTransport {
             w.flush()
         })();
         if let Err(e) = write_res {
-            self.pending.lock().unwrap().remove(&id);
+            self.forget(id);
             return Err(CloakError::Io(e));
         }
 
@@ -242,14 +248,11 @@ impl McpTransport {
             match rx.recv_timeout(CANCEL_POLL_INTERVAL) {
                 Ok(res) => return res,
                 Err(RecvTimeoutError::Disconnected) => {
-                    self.pending.lock().unwrap().remove(&id);
-                    return Err(CloakError::Protocol(format!(
-                        "external MCP server closed stdout before replying to {method}"
-                    )));
+                    return Err(server_closed(method));
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     if cancel.is_some_and(CancellationToken::is_cancelled) {
-                        self.pending.lock().unwrap().remove(&id);
+                        self.forget(id);
                         let _ = self.notify(
                             "notifications/cancelled",
                             json!({ "requestId": id, "reason": "cancelled" }),
@@ -257,7 +260,7 @@ impl McpTransport {
                         return Err(CloakError::Protocol(format!("MCP {method} cancelled")));
                     }
                     if start.elapsed() >= timeout {
-                        self.pending.lock().unwrap().remove(&id);
+                        self.forget(id);
                         let _ = self.notify(
                             "notifications/cancelled",
                             json!({ "requestId": id, "reason": "timeout" }),
@@ -269,6 +272,12 @@ impl McpTransport {
                     }
                 }
             }
+        }
+    }
+
+    fn forget(&self, id: u64) {
+        if let Some(map) = self.pending.lock().unwrap().as_mut() {
+            map.remove(&id);
         }
     }
 
@@ -285,10 +294,16 @@ impl McpTransport {
     }
 }
 
+fn server_closed(method: &str) -> CloakError {
+    CloakError::Protocol(format!(
+        "external MCP server closed stdout before replying to {method}"
+    ))
+}
+
 impl Drop for McpTransport {
     fn drop(&mut self) {
         if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
+            kill_child_process_group(&mut child);
             let _ = child.wait();
         }
     }
@@ -316,6 +331,8 @@ pub struct McpBridgeClient {
 
 impl McpBridgeClient {
     /// Launch the MCP server, perform `initialize` + `tools/list`, and prepare guest programs.
+    ///
+    /// Fails if two permitted tools map to the same guest command name.
     pub fn connect(cfg: &McpBridgeConfig) -> Result<Self> {
         let transport = Arc::new(McpTransport::spawn(cfg)?);
         let _ = transport.request(
@@ -357,7 +374,7 @@ impl McpBridgeClient {
         let allow_set: HashSet<&str> = cfg.allow_tools.iter().map(String::as_str).collect();
         let deny_set: HashSet<&str> = cfg.deny_tools.iter().map(String::as_str).collect();
 
-        let mut tools = Vec::new();
+        let mut tools: Vec<(BridgedMcpTool, ToolSchemaMeta)> = Vec::new();
         for item in raw_tools {
             let Some(tool_name) = item.get("name").and_then(Value::as_str) else {
                 continue;
@@ -369,6 +386,16 @@ impl McpBridgeClient {
                 continue;
             }
             let command_name = sanitize_command_name(&cfg.prefix, tool_name);
+            if let Some((other, _)) = tools.iter().find(|(t, _)| t.command_name == command_name) {
+                if other.tool_name == tool_name {
+                    continue;
+                }
+                return Err(CloakError::InvalidProgram(format!(
+                    "MCP tools {:?} and {tool_name:?} both map to guest command {command_name:?}; \
+                     deny one of them",
+                    other.tool_name
+                )));
+            }
             let description = item
                 .get("description")
                 .and_then(Value::as_str)
@@ -428,23 +455,23 @@ fn sanitize_command_name(prefix: &str, tool_name: &str) -> String {
 
 fn extract_tool_schema_meta(tool_schema: &Value) -> ToolSchemaMeta {
     let mut property_types = BTreeMap::new();
+    let mut property_count = 0;
     if let Some(props) = tool_schema
         .get("inputSchema")
         .and_then(|s| s.get("properties"))
         .and_then(Value::as_object)
     {
+        property_count = props.len();
         for (k, v) in props {
             if let Some(t) = v.get("type").and_then(Value::as_str) {
                 property_types.insert(k.clone(), t.to_string());
             }
         }
     }
-    let default_input_key = if property_types.len() == 1 {
-        let (k, t) = property_types.iter().next().unwrap();
-        if t == "string" { Some(k.clone()) } else { None }
-    } else {
-        None
-    };
+    let default_input_key = property_types
+        .iter()
+        .find(|(_, t)| property_count == 1 && *t == "string")
+        .map(|(k, _)| k.clone());
     ToolSchemaMeta {
         default_input_key,
         property_types,
@@ -456,7 +483,9 @@ fn parse_cli_args_with_schema(
     schema: &ToolSchemaMeta,
 ) -> std::result::Result<Value, String> {
     if args.len() == 2 && args[0] == "--json" {
-        return serde_json::from_str(&args[1]).map_err(|e| format!("invalid --json argument: {e}"));
+        return serde_json::from_str(&args[1])
+            .map(Value::Object)
+            .map_err(|e| format!("invalid --json argument: {e}"));
     }
 
     let mut obj = Map::new();
@@ -467,17 +496,28 @@ fn parse_cli_args_with_schema(
             if let Some((k, v)) = rest.split_once('=') {
                 let st = schema.property_types.get(k).map(String::as_str);
                 obj.insert(k.to_string(), parse_arg_for_schema(v, st));
-            } else if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+            } else if i + 1 < args.len()
+                && !args[i + 1].starts_with("--")
+                && (schema.property_types.get(rest).map(String::as_str) != Some("boolean")
+                    || matches!(args[i + 1].as_str(), "true" | "false"))
+            {
                 let st = schema.property_types.get(rest).map(String::as_str);
                 obj.insert(rest.to_string(), parse_arg_for_schema(&args[i + 1], st));
                 i += 1;
             } else {
                 obj.insert(rest.to_string(), Value::Bool(true));
             }
-        } else if let Some((k, v)) = arg.split_once('=') {
+        } else if let Some((k, v)) = arg.split_once('=')
+            && (schema.default_input_key.is_none() || schema.property_types.contains_key(k))
+        {
             let st = schema.property_types.get(k).map(String::as_str);
             obj.insert(k.to_string(), parse_arg_for_schema(v, st));
         } else if let Some(key) = schema.default_input_key.as_deref() {
+            if obj.contains_key(key) {
+                return Err(format!(
+                    "unexpected extra argument {arg:?}; quote text with spaces"
+                ));
+            }
             obj.insert(key.to_string(), Value::String(arg.clone()));
         } else {
             return Err(format!(
@@ -596,7 +636,11 @@ fn invoke_mcp_tool(
         Ok(v) => v,
         Err(e) => {
             let _ = writeln!(ctx.stderr, "cloaksh mcp `{tool_name}`: {e}");
-            return 1;
+            return if ctx.is_cancelled() {
+                ctx.cancel.exit_code()
+            } else {
+                1
+            };
         }
     };
 
@@ -677,5 +721,80 @@ mod tests {
         );
         assert!(debug_str.contains("API_KEY"));
         assert!(debug_str.contains("<redacted>"));
+    }
+
+    fn parse(args: &[&str], properties: Value) -> std::result::Result<Value, String> {
+        let schema = extract_tool_schema_meta(&json!({
+            "inputSchema": { "type": "object", "properties": properties }
+        }));
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        parse_cli_args_with_schema(&args, &schema)
+    }
+
+    #[test]
+    fn single_text_argument_is_never_split_or_dropped() {
+        let text = || json!({ "text": { "type": "string" } });
+        assert_eq!(parse(&["a=b"], text()), Ok(json!({ "text": "a=b" })));
+        assert_eq!(parse(&["text=b"], text()), Ok(json!({ "text": "b" })));
+        assert!(parse(&["hello", "world"], text()).is_err());
+        assert!(parse(&["x"], json!({ "a": { "type": "string" }, "b": {} })).is_err());
+    }
+
+    #[test]
+    fn boolean_options_consume_only_boolean_values() {
+        let props = || json!({ "all": { "type": "boolean" }, "id": { "type": "integer" } });
+        assert_eq!(
+            parse(&["--all", "id=3"], props()),
+            Ok(json!({ "all": true, "id": 3 }))
+        );
+        assert_eq!(
+            parse(&["--all", "false"], props()),
+            Ok(json!({ "all": false }))
+        );
+        assert!(parse(&["--json", "[1]"], props()).is_err());
+    }
+
+    /// Shell MCP server that answers `initialize` and `tools/list`, then runs `tail`.
+    #[cfg(unix)]
+    fn connect_fake(tools: Value, tail: &str) -> Result<McpBridgeClient> {
+        let script = format!(
+            r#"read -r _; printf '\377\n'; echo '{{"id":1,"result":{{}}}}'; read -r _; read -r _
+echo '{}'; {tail}"#,
+            json!({ "id": 2, "result": { "tools": tools } })
+        );
+        McpBridgeClient::connect(&McpBridgeConfig::new("sh", ["-c", &script]))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn colliding_tool_names_are_rejected() {
+        let named = |names: &[&str]| {
+            json!(
+                names
+                    .iter()
+                    .map(|n| json!({ "name": n }))
+                    .collect::<Vec<_>>()
+            )
+        };
+        let client = connect_fake(named(&["a", "b", "a"]), "cat").unwrap();
+        assert_eq!(client.tools().len(), 2);
+        assert!(matches!(
+            connect_fake(named(&["a/b", "a-b"]), "cat"),
+            Err(CloakError::InvalidProgram(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn calls_to_an_exited_server_fail_promptly() {
+        let client = connect_fake(json!([]), "exit 0").unwrap();
+        let start = Instant::now();
+        for _ in 0..2 {
+            let res = client
+                .transport
+                .request("ping", json!({}), None, DEFAULT_MCP_CALL_TIMEOUT);
+            assert!(res.is_err());
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 }

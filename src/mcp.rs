@@ -1,4 +1,4 @@
-//! Zero-dependency Model Context Protocol (MCP) stdio server (JSON-RPC 2.0) for `cloaksh`.
+//! Built-in Model Context Protocol (MCP) stdio server (JSON-RPC 2.0) for `cloaksh`.
 //!
 //! Exposes the hybrid Linux shell to AI agents (`Claude Code`, `Codex`, `Antigravity`,
 //! `Cursor`, `OpenCode`) with:
@@ -47,18 +47,18 @@ impl CloakMcpServer {
     }
 
     fn serve<R: BufRead, W: Write>(&mut self, mut reader: R, mut writer: W) -> Result<()> {
-        let mut line = String::new();
+        let mut line = Vec::new();
         loop {
             line.clear();
-            let n = reader.read_line(&mut line)?;
+            let n = reader.read_until(b'\n', &mut line)?;
             if n == 0 {
                 break;
             }
-            let trimmed = line.trim();
+            let trimmed = line.trim_ascii();
             if trimmed.is_empty() {
                 continue;
             }
-            let req: Value = match serde_json::from_str(trimmed) {
+            let req: Value = match serde_json::from_slice(trimmed) {
                 Ok(v) => v,
                 Err(err) => {
                     let resp = json!({
@@ -88,14 +88,15 @@ impl CloakMcpServer {
     }
 
     fn handle_request(&mut self, req: &Value) -> Option<Value> {
-        let id = req.get("id").cloned();
-        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-
+        let Some(method) = req.get("method").and_then(Value::as_str) else {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": req.get("id").cloned().unwrap_or(Value::Null),
+                "error": { "code": -32600, "message": "invalid request: expected an object with a method" }
+            }));
+        };
         // JSON-RPC notifications have no id and expect no reply.
-        if id.is_none() && method.starts_with("notifications/") {
-            return None;
-        }
-        let id = id.unwrap_or(Value::Null);
+        let id = req.get("id").cloned()?;
 
         let result = match method {
             "initialize" => Ok(json!({
@@ -149,6 +150,7 @@ impl CloakMcpServer {
                     "stdout": out.stdout,
                     "stderr": out.stderr,
                     "exit_code": out.exit_code,
+                    "signal": out.signal,
                     "pid": out.pid,
                     "duration_ms": out.duration_ms,
                     "snapshot_id": out.snapshot_id,
@@ -454,5 +456,33 @@ mod tests {
             assert!(message.starts_with(expected), "{name}: {message}");
             assert!(server.shell.is_none());
         }
+    }
+
+    #[test]
+    fn malformed_input_and_notifications_do_not_stop_the_session() {
+        let input = b"\xff\xfe\n[]\n{\"id\":1}\n{\"method\":\"tools/call\"}\n\
+            {\"id\":2,\"method\":\"nope\"}\n{\"id\":3,\"method\":\"ping\"}\n";
+        let mut output = Vec::new();
+        let mut server = CloakMcpServer::new(CloakConfig::default().with_offline(true));
+        server.run_with_io(&input[..], &mut output).unwrap();
+        let replies: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let summary: Vec<_> = replies
+            .iter()
+            .map(|r| (r["id"].clone(), r["error"]["code"].as_i64()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (Value::Null, Some(-32700)),
+                (Value::Null, Some(-32600)),
+                (json!(1), Some(-32600)),
+                (json!(2), Some(-32601)),
+                (json!(3), None),
+            ]
+        );
     }
 }

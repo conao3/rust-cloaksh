@@ -6,16 +6,16 @@ fmt:
 	cargo fmt --all -- --check
 
 clippy:
-	cargo clippy --all-targets -- -D warnings
+	cargo clippy --locked --all-targets -- -D warnings
 
 test:
-	cargo test --lib --bins
+	cargo test --locked --lib --bins
 
 test-e2e:
-	cargo test --release --test e2e -- --nocapture --test-threads=1
+	cargo test --locked --release --test e2e -- --nocapture --test-threads=1
 
 package:
-	cargo package --list --allow-dirty
+	cargo package --locked --list --allow-dirty
 
 guest:
 	$(MAKE) -C guest

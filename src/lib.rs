@@ -15,6 +15,7 @@ pub mod mcp;
 pub mod mcp_bridge;
 pub mod policy;
 pub mod protocol;
+mod rg;
 pub mod shell;
 pub mod snapshot;
 

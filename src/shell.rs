@@ -4,7 +4,7 @@
 
 use crate::bridge::{
     CLOAK_BRIDGE_BINARY, GUEST_BRIDGE_PATH, HostContext, ProgramRegistry, RegisteredProgram,
-    VsockBridgeServer, WorkspaceMapping,
+    VsockBridgeServer, WorkspaceMapping, normalize_posix_path,
 };
 use crate::error::{CloakError, Result};
 use crate::mcp_bridge::{BridgedMcpTool, McpBridgeClient, McpBridgeConfig};
@@ -143,7 +143,13 @@ pub struct CloakShell {
 
 impl CloakShell {
     /// Boot a new `CloakShell` micro-VM, install `cloak-bridge`, and wire any pre-registered programs.
+    ///
+    /// Fails before starting the VM if two mounts share a guest path.
     pub fn boot(config: CloakConfig) -> Result<Self> {
+        for (i, m) in config.vm.mounts.iter().enumerate() {
+            let earlier = &config.vm.mounts[..i];
+            reject_mounted_path(&m.guest_path, earlier.iter().map(|m| &m.guest_path))?;
+        }
         let workspaces: Vec<WorkspaceMapping> = config
             .vm
             .mounts
@@ -441,11 +447,7 @@ impl CloakShell {
             })
         } else {
             // Fast in-place :cow workspace rollback (no VM restart!).
-            // Validate all archives before discarding live workspace state, and keep a
-            // pre-discard capture to roll back if a replay fails mid-way.
-            for ws in &snap.workspaces {
-                crate::snapshot::validate_cow_workspace_replay(ws)?;
-            }
+            // Keep a pre-discard capture to roll back if a replay fails mid-way.
             let vm = self.vm()?;
             let ws_mappings = self.workspaces.read().unwrap().clone();
             let pre_discard = crate::snapshot::capture_cow_workspaces(vm, &ws_mappings).ok();
@@ -591,8 +593,16 @@ impl CloakShell {
             .map_err(|e| CloakError::Vm(format!("discard_workspace({guest_path}): {e}")))
     }
 
-    /// Dynamically mount an additional host directory in `:cow` mode.
+    /// Dynamically mount an additional host directory in `:cow` mode at an unused guest path.
     pub fn mount_cow(&self, host_path: &Path, guest_path: &str) -> Result<()> {
+        reject_mounted_path(
+            guest_path,
+            self.workspaces
+                .read()
+                .unwrap()
+                .iter()
+                .map(|ws| &ws.guest_path),
+        )?;
         self.vm()?
             .mount_cow(host_path, guest_path)
             .map_err(|e| CloakError::Vm(format!("mount_cow({guest_path}): {e}")))?;
@@ -624,6 +634,22 @@ impl Drop for CloakShell {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn reject_mounted_path<'a>(
+    guest_path: &str,
+    mounted: impl IntoIterator<Item = &'a String>,
+) -> Result<()> {
+    let wanted = normalize_posix_path(guest_path);
+    if mounted
+        .into_iter()
+        .any(|path| normalize_posix_path(path) == wanted)
+    {
+        return Err(CloakError::InvalidMount(format!(
+            "guest path {guest_path:?} is already mounted"
+        )));
+    }
+    Ok(())
 }
 
 fn restore_vm_from_ram(ram: &unkernel_rs::RamSnapshot) -> Result<Vm> {
@@ -682,40 +708,54 @@ fn install_guest_bridge(vm: &Vm) -> Result<()> {
     Ok(())
 }
 
+/// Programs installed per guest request, which `unkernel-rs` limits to 64 KiB.
+const STUB_BATCH: usize = 64;
+
 fn install_program_stubs(vm: &Vm, programs: &[RegisteredProgram]) -> Result<()> {
-    if programs.is_empty() {
-        return Ok(());
-    }
-    // Batch all stub creations into one root shell invocation using safe positional args.
-    let mut script = String::from("set -e\n");
-    let mut args = vec!["-c".to_string()];
-    // Placeholder for script at index 1; filled below.
-    args.push(String::new());
-    args.push("_".to_string());
-
-    for (idx, prog) in programs.iter().enumerate() {
-        let p_arg = idx * 2 + 1;
-        let c_arg = idx * 2 + 2;
-        script.push_str(&format!(
-            "mkdir -p \"$(dirname \"${{{p_arg}}}\")\" && rm -f \"${{{p_arg}}}\" && printf '%s' \"${{{c_arg}}}\" > \"${{{p_arg}}}\" && chmod 755 \"${{{p_arg}}}\"\n"
-        ));
-        args.push(prog.guest_path.clone());
-        args.push(prog.stub_contents());
-    }
-    args[1] = script;
-
-    let mut opts = ExecOptions::new("sh", args);
-    opts.user = Some("root".to_string());
-    opts.timeout_ms = Some(10_000);
-    let res = vm
-        .exec(&opts)
-        .map_err(|e| CloakError::Vm(format!("install program stubs failed: {e}")))?;
-    if res.exit_code != Some(0) {
-        return Err(CloakError::Vm(format!(
-            "install program stubs exited {:?}: {}",
-            res.exit_code,
-            res.stderr_lossy()
-        )));
+    let script = r#"set -e
+while [ $# -gt 0 ]; do
+  mkdir -p "$(dirname "$1")"
+  rm -f "$1"
+  printf '%s' "$2" > "$1"
+  chmod 755 "$1"
+  shift 2
+done"#;
+    for batch in programs.chunks(STUB_BATCH) {
+        let mut args: Vec<String> = ["-c", script, "_"].map(String::from).into();
+        for prog in batch {
+            args.push(prog.guest_path.clone());
+            args.push(prog.stub_contents());
+        }
+        let mut opts = ExecOptions::new("sh", args);
+        opts.user = Some("root".to_string());
+        opts.timeout_ms = Some(10_000);
+        let res = vm
+            .exec(&opts)
+            .map_err(|e| CloakError::Vm(format!("install program stubs failed: {e}")))?;
+        if res.exit_code != Some(0) {
+            return Err(CloakError::Vm(format!(
+                "install program stubs exited {:?}: {}",
+                res.exit_code,
+                res.stderr_lossy()
+            )));
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_guest_mounts_are_rejected_before_boot() {
+        let cfg = CloakConfig::default()
+            .with_offline(true)
+            .with_cow_mount(".", "/work")
+            .with_cow_mount(".", "/work/");
+        assert!(matches!(
+            CloakShell::boot(cfg),
+            Err(CloakError::InvalidMount(_))
+        ));
+    }
 }

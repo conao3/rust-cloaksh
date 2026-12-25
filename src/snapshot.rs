@@ -206,19 +206,19 @@ fn inspect_guest_entries(
 cd "$1" || exit 1
 shift
 for p in "$@"; do
-  if [ -L "$p" ]; then
-    t=$(readlink "$p" 2>/dev/null || true)
+  if [ -L "./$p" ]; then
+    t=$(readlink "./$p" 2>/dev/null || true)
     printf 'L\0%s\0%s\0' "$p" "$t"
-  elif [ -d "$p" ]; then
-    m=$(stat -c '%a' "$p" 2>/dev/null || echo 755)
+  elif [ -d "./$p" ]; then
+    m=$(stat -c '%a' "./$p" 2>/dev/null || echo 755)
     printf 'D\0%s\0%s\0' "$p" "$m"
-  elif [ -e "$p" ]; then
-    m=$(stat -c '%a' "$p" 2>/dev/null || echo 644)
+  elif [ -e "./$p" ]; then
+    m=$(stat -c '%a' "./$p" 2>/dev/null || echo 644)
     printf 'F\0%s\0%s\0' "$p" "$m"
   else
     cand=${p%% -> *}
-    if [ "$cand" != "$p" ] && [ -L "$cand" ]; then
-      t=$(readlink "$cand" 2>/dev/null || true)
+    if [ "$cand" != "$p" ] && [ -L "./$cand" ]; then
+      t=$(readlink "./$cand" 2>/dev/null || true)
       printf 'L\0%s\0%s\0' "$cand" "$t"
     else
       printf 'X\0%s\0\0' "$p"
@@ -226,29 +226,63 @@ for p in "$@"; do
   fi
 done
 "#;
-    let mut args = Vec::with_capacity(rel_paths.len() + 3);
-    args.push("-c".to_string());
-    args.push(script.to_string());
-    args.push("_".to_string());
-    args.push(guest_root.to_string());
-    args.extend(rel_paths.iter().cloned());
+    let mut out = Vec::with_capacity(rel_paths.len());
+    for batch in path_batches(rel_paths) {
+        let stdout = exec_on_paths(vm, script, guest_root, batch, "inspect_guest_entries")?;
+        parse_guest_entries(&stdout, &mut out);
+    }
+    Ok(out)
+}
 
+/// Upper bound for the path bytes passed to one guest command. `unkernel-rs` limits the whole
+/// request, including the script and per-argument framing, to 64 KiB.
+const MAX_PATH_BATCH_BYTES: usize = 32 * 1024;
+
+/// Split `paths` so that large change sets stay within the guest request size limit.
+fn path_batches(mut paths: &[String]) -> impl Iterator<Item = &[String]> {
+    std::iter::from_fn(move || {
+        let mut bytes = 0usize;
+        let fitting = paths
+            .iter()
+            .take_while(|p| {
+                bytes += p.len() + 1;
+                bytes <= MAX_PATH_BATCH_BYTES
+            })
+            .count();
+        let (batch, rest) = paths.split_at(fitting.max(1).min(paths.len()));
+        paths = rest;
+        (!batch.is_empty()).then_some(batch)
+    })
+}
+
+/// Run `script` as root with `guest_root` as `$1`, followed by `paths`.
+fn exec_on_paths(
+    vm: &Vm,
+    script: &str,
+    guest_root: &str,
+    paths: &[String],
+    what: &str,
+) -> Result<Vec<u8>> {
+    let mut args: Vec<String> = ["-c", script, "_", guest_root].map(String::from).into();
+    args.extend(paths.iter().cloned());
     let mut opts = ExecOptions::new("sh", args);
     opts.user = Some("root".to_string());
     opts.timeout_ms = Some(10_000);
     let res = vm
         .exec(&opts)
-        .map_err(|e| CloakError::Vm(format!("inspect_guest_entries({guest_root}): {e}")))?;
+        .map_err(|e| CloakError::Vm(format!("{what}({guest_root}): {e}")))?;
     if res.exit_code != Some(0) {
         return Err(CloakError::Vm(format!(
-            "inspect_guest_entries({guest_root}) exited {:?}: {}",
+            "{what}({guest_root}) exited {:?}: {}",
             res.exit_code,
             res.stderr_lossy()
         )));
     }
+    Ok(res.stdout)
+}
 
-    let mut out = Vec::with_capacity(rel_paths.len());
-    let mut fields = res.stdout.split(|&b| b == 0);
+fn parse_guest_entries(stdout: &[u8], out: &mut Vec<(String, GuestEntryMeta)>) {
+    let mut fields = stdout.split(|&b| b == 0);
     while let (Some(kind_b), Some(path_b), Some(val_b)) =
         (fields.next(), fields.next(), fields.next())
     {
@@ -265,7 +299,6 @@ done
         };
         out.push((path, meta));
     }
-    Ok(out)
 }
 
 /// Capture a [`CloakSnapshot`] from `vm` according to `mode`.
@@ -318,33 +351,15 @@ pub fn replay_cow_workspace(vm: &Vm, ws: &CapturedCowWorkspace) -> Result<(usize
     let mut replayed_entries = 0usize;
 
     if !ws.deleted.is_empty() {
-        let mut args = vec![
-            "-c".to_string(),
-            r#"cd "$1" && shift && for p in "$@"; do rm -rf -- "$p"; done"#.to_string(),
-            "_".to_string(),
-            ws.guest_path.clone(),
-        ];
-        for rel in &ws.deleted {
-            args.push(rel.clone());
-        }
-        let mut opts = ExecOptions::new("sh", args);
-        opts.user = Some("root".to_string());
-        opts.timeout_ms = Some(10_000);
-        let res = vm
-            .exec(&opts)
-            .map_err(|e| CloakError::Vm(format!("replay deletions failed: {e}")))?;
-        if res.exit_code != Some(0) {
-            return Err(CloakError::Vm(format!(
-                "replay deletions exited {:?}: {}",
-                res.exit_code,
-                res.stderr_lossy()
-            )));
+        let script = r#"cd "$1" && shift && for p in "$@"; do rm -rf -- "$p"; done"#;
+        for batch in path_batches(&ws.deleted) {
+            exec_on_paths(vm, script, &ws.guest_path, batch, "replay deletions")?;
         }
         replayed_deletions = ws.deleted.len();
     }
 
     if !ws.entries.is_empty() {
-        let tar_bytes = build_ustar_archive(&ws.entries)?;
+        let tar_bytes = build_ustar_archive(&ws.entries);
         let mut opts = ExecOptions::new("tar", ["-xpf", "-", "-C", &ws.guest_path]);
         opts.user = Some("root".to_string());
         opts.stdin = Some(tar_bytes);
@@ -365,56 +380,35 @@ pub fn replay_cow_workspace(vm: &Vm, ws: &CapturedCowWorkspace) -> Result<(usize
     Ok((replayed_entries, replayed_deletions))
 }
 
-/// Validate that all entries in `ws` can be encoded into a POSIX USTAR archive before
-/// discarding any live workspace state.
-pub(crate) fn validate_cow_workspace_replay(ws: &CapturedCowWorkspace) -> Result<()> {
-    if !ws.entries.is_empty() {
-        let _ = build_ustar_archive(&ws.entries)?;
-    }
-    Ok(())
-}
-
-/// Build a minimal POSIX USTAR tar archive in memory so binary files and arbitrary
+/// Build a minimal USTAR archive in memory, with GNU long-name records where needed, so binary files and arbitrary
 /// filenames can be restored in one guest invocation without shell escaping.
-fn build_ustar_archive(entries: &BTreeMap<String, CowEntrySnapshot>) -> Result<Vec<u8>> {
+///
+/// Parent directories get no entry of their own unless they are part of the overlay: `tar`
+/// would otherwise overwrite the mode of directories that exist only on the host.
+fn build_ustar_archive(entries: &BTreeMap<String, CowEntrySnapshot>) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut created_dirs = std::collections::BTreeSet::new();
 
     for (rel, entry) in entries {
         let clean = rel.trim_start_matches('/');
         if clean.is_empty() {
             continue;
         }
-        // Ensure parent directories exist before writing nested files.
-        let mut prefix = String::new();
-        let parts: Vec<&str> = clean.split('/').collect();
-        for dir_part in &parts[..parts.len().saturating_sub(1)] {
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(dir_part);
-            if created_dirs.insert(prefix.clone()) {
-                push_ustar_entry(&mut out, &format!("{prefix}/"), b"", b'5', 0o755, None)?;
-            }
-        }
         match entry {
             CowEntrySnapshot::Dir { mode } => {
-                if created_dirs.insert(clean.to_string()) {
-                    push_ustar_entry(&mut out, &format!("{clean}/"), b"", b'5', *mode, None)?;
-                }
+                push_ustar_entry(&mut out, &format!("{clean}/"), b"", b'5', *mode, None);
             }
             CowEntrySnapshot::File { data, mode } => {
-                push_ustar_entry(&mut out, clean, data, b'0', *mode, None)?;
+                push_ustar_entry(&mut out, clean, data, b'0', *mode, None);
             }
             CowEntrySnapshot::Symlink { target } => {
-                push_ustar_entry(&mut out, clean, b"", b'2', 0o777, Some(target.as_str()))?;
+                push_ustar_entry(&mut out, clean, b"", b'2', 0o777, Some(target.as_str()));
             }
         }
     }
 
     // Standard 1024-byte EOF trailer.
     out.resize(out.len() + 1024, 0);
-    Ok(out)
+    out
 }
 
 fn push_ustar_entry(
@@ -424,21 +418,15 @@ fn push_ustar_entry(
     typeflag: u8,
     mode: u32,
     linkname: Option<&str>,
-) -> Result<()> {
-    let name_bytes = name.as_bytes();
-    let (prefix_bytes, short_name) = if name_bytes.len() <= 100 {
-        (&b""[..], name_bytes)
-    } else if let Some(pos) = name_bytes[..name_bytes.len().min(155)]
-        .iter()
-        .rposition(|&b| b == b'/')
-        && name_bytes.len() - pos - 1 <= 100
-    {
-        (&name_bytes[..pos], &name_bytes[pos + 1..])
-    } else {
-        return Err(CloakError::Vm(format!(
-            "cow path too long for ustar header: {name:?}"
-        )));
-    };
+) {
+    let link = linkname.unwrap_or_default();
+    if link.len() > USTAR_NAME_BYTES {
+        push_gnu_long_record(out, b'K', link);
+    }
+    let (prefix_bytes, short_name) = split_ustar_name(name.as_bytes()).unwrap_or_else(|| {
+        push_gnu_long_record(out, b'L', name);
+        (b"", &name.as_bytes()[..USTAR_NAME_BYTES])
+    });
 
     let mut hdr = [0u8; 512];
     hdr[..short_name.len()].copy_from_slice(short_name);
@@ -449,15 +437,8 @@ fn push_ustar_entry(
     write_octal(&mut hdr[136..148], now_epoch_ms() / 1000);
     hdr[148..156].fill(b' '); // checksum placeholder
     hdr[156] = typeflag;
-    if let Some(target) = linkname {
-        let target_bytes = target.as_bytes();
-        if target_bytes.len() > 100 {
-            return Err(CloakError::Vm(format!(
-                "cow symlink target too long for ustar header: {target:?}"
-            )));
-        }
-        hdr[157..157 + target_bytes.len()].copy_from_slice(target_bytes);
-    }
+    let link = &link.as_bytes()[..link.len().min(USTAR_NAME_BYTES)];
+    hdr[157..157 + link.len()].copy_from_slice(link);
     hdr[257..263].copy_from_slice(b"ustar\0");
     hdr[263..265].copy_from_slice(b"00");
     if !prefix_bytes.is_empty() {
@@ -472,7 +453,27 @@ fn push_ustar_entry(
     out.extend_from_slice(data);
     let pad = (512 - (data.len() % 512)) % 512;
     out.resize(out.len() + pad, 0);
-    Ok(())
+}
+
+const USTAR_NAME_BYTES: usize = 100;
+const USTAR_PREFIX_BYTES: usize = 155;
+
+/// Split `name` into the USTAR `(prefix, name)` fields, or return `None` if it does not fit.
+fn split_ustar_name(name: &[u8]) -> Option<(&[u8], &[u8])> {
+    if name.len() <= USTAR_NAME_BYTES {
+        return Some((b"", name));
+    }
+    // The name field must not be empty, so ignore a trailing slash.
+    let limit = (name.len() - 1).min(USTAR_PREFIX_BYTES + 1);
+    let pos = name[..limit].iter().rposition(|&b| b == b'/')?;
+    (name.len() - pos - 1 <= USTAR_NAME_BYTES).then(|| (&name[..pos], &name[pos + 1..]))
+}
+
+/// Emit a GNU record carrying the full name (`L`) or link target (`K`) of the next entry.
+fn push_gnu_long_record(out: &mut Vec<u8>, typeflag: u8, value: &str) {
+    let mut data = value.as_bytes().to_vec();
+    data.push(0);
+    push_ustar_entry(out, "././@LongLink", &data, typeflag, 0o644, None);
 }
 
 fn write_octal(dst: &mut [u8], val: u64) {
@@ -608,12 +609,11 @@ mod tests {
                 mode: 0o644,
             },
         );
-        let tar = build_ustar_archive(&entries).unwrap();
-        // 1 dir header + 1 file header + 1 data block + 2 EOF blocks = 5 * 512 bytes
-        assert_eq!(tar.len(), 5 * 512);
+        let tar = build_ustar_archive(&entries);
+        // 1 file header + 1 data block + 2 EOF blocks = 4 * 512 bytes
+        assert_eq!(tar.len(), 4 * 512);
         assert_eq!(&tar[257..262], b"ustar");
         verify_ustar_checksum(&tar[0..512]);
-        verify_ustar_checksum(&tar[512..1024]);
     }
 
     #[test]
@@ -632,7 +632,7 @@ mod tests {
                 target: "s.sh".to_string(),
             },
         );
-        let tar = build_ustar_archive(&entries).unwrap();
+        let tar = build_ustar_archive(&entries);
         // BTreeMap order: "link" (header only) then "s.sh" (header + 1 data block)
         let link_hdr = &tar[0..512];
         verify_ustar_checksum(link_hdr);
@@ -671,5 +671,76 @@ mod tests {
         let ok = history.pop_steps_with(1, |snap| Ok(snap.id)).unwrap();
         assert_eq!(ok, 2);
         assert_eq!(history.len(), 1);
+    }
+
+    #[test]
+    fn ustar_names_split_or_fall_back_to_gnu_records() {
+        let dir = format!("{}/", "d".repeat(120));
+        assert_eq!(split_ustar_name(dir.as_bytes()), None);
+        let nested = format!("{}/{}", "p".repeat(155), "n".repeat(100));
+        let (prefix, name) = split_ustar_name(nested.as_bytes()).unwrap();
+        assert_eq!((prefix.len(), name.len()), (155, 100));
+        assert_eq!(split_ustar_name(format!("x{nested}").as_bytes()), None);
+    }
+
+    /// Extract with the host `tar` to check archives against an independent implementation.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn archives_restore_long_paths_and_keep_host_directory_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+
+        let out = tempfile::tempdir().unwrap();
+        let private = out.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let deep = format!("{}/{}", vec!["d".repeat(90); 4].join("/"), "f".repeat(200));
+        let target = "t".repeat(150);
+        let file = |data: &[u8]| CowEntrySnapshot::File {
+            data: data.to_vec(),
+            mode: 0o640,
+        };
+        let entries = BTreeMap::from([
+            (deep.clone(), file(b"deep")),
+            ("private/new".to_string(), file(b"new")),
+            (
+                "link".to_string(),
+                CowEntrySnapshot::Symlink {
+                    target: target.clone(),
+                },
+            ),
+        ]);
+
+        let mut child = Command::new("tar")
+            .args(["-xpf", "-", "-C"])
+            .arg(out.path())
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        std::io::Write::write_all(&mut stdin, &build_ustar_archive(&entries)).unwrap();
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+
+        assert_eq!(std::fs::read(out.path().join(&deep)).unwrap(), b"deep");
+        assert_eq!(std::fs::read(private.join("new")).unwrap(), b"new");
+        let mode = std::fs::metadata(&private).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let link = std::fs::read_link(out.path().join("link")).unwrap();
+        assert_eq!(link.to_str(), Some(target.as_str()));
+    }
+
+    #[test]
+    fn path_batches_cover_every_path_within_the_limit() {
+        let mut paths: Vec<String> = (0..5_000).map(|i| format!("dir/{i:060}")).collect();
+        paths.push("x".repeat(MAX_PATH_BATCH_BYTES * 2));
+        let batches: Vec<_> = path_batches(&paths).collect();
+        assert!(batches.len() > 2);
+        assert_eq!(batches.concat(), paths);
+        for batch in batches.iter().filter(|b| b.len() > 1) {
+            assert!(batch.iter().map(|p| p.len() + 1).sum::<usize>() <= MAX_PATH_BATCH_BYTES);
+        }
+        assert_eq!(path_batches(&[]).count(), 0);
     }
 }

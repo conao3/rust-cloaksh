@@ -8,13 +8,15 @@
 //! - [`native_rg_program`]: bridges guest `rg` to the host's native `rg` binary with full
 //!   `:cow` workspace overlay awareness (created, modified, and deleted staged files).
 
-use crate::bridge::{HostContext, RegisteredProgram, ResolvedMountPath};
+use crate::bridge::{CancellationToken, HostContext, RegisteredProgram};
 use crate::error::Result;
-use std::collections::{BTreeMap, HashSet};
+use crate::rg::run_cow_aware_rg;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Safe baseline host environment variables forwarded to wrapped host CLIs by default.
@@ -30,13 +32,17 @@ const DEFAULT_PASSTHROUGH_ENV: &[&str] = &[
 ];
 
 /// Subcommand policy rule evaluated on the host before a privileged tool executes.
+///
+/// Prefer allow rules: they accept only arguments that start with a listed prefix. A policy
+/// with deny rules alone permits every other subcommand, including aliases of a denied one.
 #[derive(Debug, Clone)]
 pub struct SubcommandPolicy {
     /// Allowed leading argument prefixes, e.g. `["pr", "list"]`, `["issue", "view"]`.
     /// If non-empty, a command must match at least one allowed prefix.
     pub allow_prefixes: Vec<Vec<String>>,
     /// Explicitly denied leading argument prefixes, e.g. `["repo", "delete"]`.
-    /// Deny rules always take precedence over allow rules.
+    /// Deny rules always take precedence over allow rules, and also match when options
+    /// precede or separate the words, e.g. `--repo org/x repo delete`.
     pub deny_prefixes: Vec<Vec<String>>,
 }
 
@@ -71,7 +77,7 @@ impl SubcommandPolicy {
     /// Evaluate whether `args` are permitted by this policy.
     pub fn check(&self, args: &[String]) -> std::result::Result<(), String> {
         for denied in &self.deny_prefixes {
-            if matches_prefix(args, denied) {
+            if matches_denied(args, denied) {
                 return Err(format!(
                     "subcommand {:?} is explicitly denied by host policy",
                     denied.join(" ")
@@ -97,6 +103,30 @@ impl Default for SubcommandPolicy {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Match `denied` at the start of `args`, skipping options and, because their arity is unknown,
+/// optionally one value after each option.
+fn matches_denied(args: &[String], denied: &[String]) -> bool {
+    // reachable[i]: the words matched so far can end just before args[i].
+    let mut reachable = vec![false; args.len() + 1];
+    reachable[0] = true;
+    for word in denied {
+        for i in 0..args.len() {
+            if reachable[i] && args[i].starts_with('-') {
+                reachable[i + 1] = true;
+                if !args[i].contains('=') && i + 2 <= args.len() {
+                    reachable[i + 2] = true;
+                }
+            }
+        }
+        let mut next = vec![false; args.len() + 1];
+        for i in 0..args.len() {
+            next[i + 1] = reachable[i] && args[i] == *word;
+        }
+        reachable = next;
+    }
+    reachable.contains(&true)
 }
 
 fn matches_prefix(args: &[String], prefix: &[String]) -> bool {
@@ -245,97 +275,179 @@ pub fn host_command_program(
         {
             cmd.current_dir(host_cwd);
         }
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // Place the wrapped host command in its own process group so guest SIGINT/SIGTERM
-            // cancellation terminates the entire process tree (e.g., sh -> sleep).
-            cmd.process_group(0);
-        }
 
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
+        match stream_child(ctx, cmd, &[]) {
+            Ok(code) => code,
             Err(e) => {
                 let _ = writeln!(
                     ctx.stderr,
                     "cloaksh: failed to spawn host binary {:?}: {e}",
                     spec.binary
                 );
-                return 127;
+                127
             }
-        };
-
-        let child_stdin = child.stdin.take();
-        let child_stdout = child.stdout.take();
-        let child_stderr = child.stderr.take();
-        let cancel = ctx.cancellation();
-
-        let HostContext {
-            stdin,
-            stdout,
-            stderr,
-            ..
-        } = ctx;
-
-        std::thread::scope(|scope| {
-            if let Some(mut c_in) = child_stdin {
-                scope.spawn(move || {
-                    let _ = std::io::copy(stdin, &mut c_in);
-                });
-            }
-            if let Some(mut c_out) = child_stdout {
-                scope.spawn(move || {
-                    let mut buf = [0u8; 16 * 1024];
-                    loop {
-                        match c_out.read(&mut buf) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                if stdout.write_all(&buf[..n]).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(_) => break,
-                        }
-                    }
-                });
-            }
-            if let Some(mut c_err) = child_stderr {
-                scope.spawn(move || {
-                    let mut buf = [0u8; 16 * 1024];
-                    loop {
-                        match c_err.read(&mut buf) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                if stderr.write_all(&buf[..n]).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(_) => break,
-                        }
-                    }
-                });
-            }
-
-            loop {
-                if cancel.is_cancelled() {
-                    kill_child_process_group(&mut child);
-                    let _ = child.wait();
-                    return cancel.exit_code();
-                }
-                match child.try_wait() {
-                    Ok(Some(status)) => return status.code().unwrap_or(1),
-                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                    Err(_) => return 1,
-                }
-            }
-        })
+        }
     })?;
     Ok(prog.with_description(desc))
+}
+
+/// Start `cmd` and connect it to the guest process until it exits or the guest cancels.
+///
+/// `first` is written to the child's stdin ahead of the remaining guest stdin. Returns an
+/// error only if the child cannot be started.
+pub(crate) fn stream_child(
+    ctx: &mut HostContext<'_>,
+    mut cmd: Command,
+    first: &[u8],
+) -> std::io::Result<i32> {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    isolate_process_group(&mut cmd);
+    let mut child = cmd.spawn()?;
+
+    let child_stdin = child.stdin.take();
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
+    let cancel = ctx.cancellation();
+    let stdin_closer = ctx.stdin_closer.clone();
+    let stdin_error = Mutex::new(None);
+    let open_outputs = &AtomicUsize::new(2);
+
+    let HostContext {
+        stdin,
+        stdout,
+        stderr,
+        ..
+    } = ctx;
+
+    let code = std::thread::scope(|scope| {
+        if let Some(mut c_in) = child_stdin {
+            let stdin_error = &stdin_error;
+            scope.spawn(move || {
+                if c_in.write_all(first).is_err() {
+                    return;
+                }
+                let mut buf = [0u8; 16 * 1024];
+                loop {
+                    match stdin.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) if c_in.write_all(&buf[..n]).is_ok() => {}
+                        Ok(_) => break,
+                        Err(e) => {
+                            *stdin_error.lock().unwrap() = Some(e);
+                            // Keep the pipe open until the child is killed, so that it does
+                            // not mistake the truncated input for a complete one.
+                            while open_outputs_remain(open_outputs) {
+                                std::thread::sleep(POLL_INTERVAL);
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+        scope.spawn(move || {
+            copy_output(child_stdout, stdout);
+            open_outputs.fetch_sub(1, Ordering::AcqRel);
+        });
+        scope.spawn(move || {
+            copy_output(child_stderr, stderr);
+            open_outputs.fetch_sub(1, Ordering::AcqRel);
+        });
+
+        // A background process can hold the output pipes open after the child has exited, so
+        // stay cancellable until both are closed.
+        let mut code = None;
+        loop {
+            if cancel.is_cancelled() || stdin_error.lock().unwrap().is_some() {
+                kill_child_process_group(&mut child);
+                let _ = child.wait();
+                break cancel.exit_code();
+            }
+            if code.is_none() {
+                code = match child.try_wait() {
+                    Ok(status) => status.map(exit_status_code),
+                    Err(_) => Some(1),
+                };
+                if code.is_some()
+                    && let Some(closer) = &stdin_closer
+                {
+                    closer.close();
+                }
+            }
+            match code {
+                Some(code) if !open_outputs_remain(open_outputs) => break code,
+                _ => std::thread::sleep(POLL_INTERVAL),
+            }
+        }
+    });
+
+    if let Some(err) = stdin_error.into_inner().unwrap() {
+        let _ = writeln!(ctx.stderr, "cloaksh: reading stdin failed: {err}");
+        return Ok(1);
+    }
+    Ok(code)
+}
+
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+fn open_outputs_remain(open: &AtomicUsize) -> bool {
+    open.load(Ordering::Acquire) > 0
+}
+
+fn copy_output(pipe: Option<impl Read>, out: &mut (dyn Write + Send)) {
+    let Some(mut pipe) = pipe else { return };
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) if out.write_all(&buf[..n]).is_ok() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            _ => break,
+        }
+    }
+}
+
+/// Wait for `child`, killing its process group and returning `None` if the guest cancels.
+pub(crate) fn wait_or_cancel(
+    child: &mut Child,
+    cancel: &CancellationToken,
+) -> std::io::Result<Option<ExitStatus>> {
+    loop {
+        if cancel.is_cancelled() {
+            kill_child_process_group(child);
+            child.wait()?;
+            return Ok(None);
+        }
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// POSIX shell style exit code: `128 + signal` for processes terminated by a signal.
+pub(crate) fn exit_status_code(status: ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    status.code().unwrap_or(1)
+}
+
+/// Place the command in its own process group so that termination reaches its descendants.
+pub(crate) fn isolate_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
 }
 
 /// Build a policy-enforced host command that keeps `secret` strictly in host memory.
@@ -423,483 +535,27 @@ pub fn sample_gh_program(host_token: impl Into<String>) -> Result<RegisteredProg
 /// - When a `:cow` workspace has staged creations, edits, or deletions, excludes deleted/modified
 ///   host files via `--glob !<path>` and overlays the staged files via a temporary mirror so
 ///   search results always reflect the exact guest view of `/work`.
+/// - Search paths must resolve inside a mount. Options that name host programs or files, or
+///   that follow symlinks (`--pre`, `--hostname-bin`, `--search-zip`, `--file`, `--ignore-file`,
+///   `--follow`), `--debug`, `--trace`, and unknown options are rejected with exit code 2.
 pub fn native_rg_program() -> Result<RegisteredProgram> {
     let prog = RegisteredProgram::new("rg", run_cow_aware_rg)?;
     Ok(prog.with_description("Host-native ripgrep bridge with :cow overlay awareness"))
 }
 
-fn rg_flag_takes_value(flag: &str) -> bool {
-    matches!(
-        flag,
-        "-e" | "--regexp"
-            | "-f"
-            | "--file"
-            | "-g"
-            | "--glob"
-            | "--iglob"
-            | "-t"
-            | "--type"
-            | "-T"
-            | "--type-not"
-            | "-A"
-            | "--after-context"
-            | "-B"
-            | "--before-context"
-            | "-C"
-            | "--context"
-            | "-m"
-            | "--max-count"
-            | "-d"
-            | "--max-depth"
-            | "-M"
-            | "--max-columns"
-            | "--color"
-            | "--colors"
-            | "--encoding"
-            | "--engine"
-            | "--replace"
-            | "-r"
-            | "--sort"
-            | "--sortr"
-    )
-}
-
-fn split_rg_args(args: &[String]) -> (Vec<String>, Vec<String>) {
-    let mut base_args = Vec::new();
-    let mut path_args = Vec::new();
-    let mut after_double_dash = false;
-    let mut has_explicit_pattern = false;
-    let mut seen_positional_pattern = false;
-    let mut expect_flag_value = false;
-
-    for arg in args {
-        if expect_flag_value {
-            expect_flag_value = false;
-            base_args.push(arg.clone());
-            continue;
-        }
-        if !after_double_dash && arg == "--" {
-            after_double_dash = true;
-            base_args.push(arg.clone());
-            continue;
-        }
-        if !after_double_dash && arg.starts_with('-') {
-            if matches!(arg.as_str(), "-e" | "--regexp" | "-f" | "--file")
-                || arg.starts_with("--regexp=")
-                || arg.starts_with("--file=")
-            {
-                has_explicit_pattern = true;
-            }
-            if !arg.contains('=') && rg_flag_takes_value(arg) {
-                expect_flag_value = true;
-            }
-            base_args.push(arg.clone());
-            continue;
-        }
-        if !has_explicit_pattern && !seen_positional_pattern {
-            seen_positional_pattern = true;
-            base_args.push(arg.clone());
-            continue;
-        }
-        path_args.push(arg.clone());
-    }
-    (base_args, path_args)
-}
-
-fn run_cow_aware_rg(ctx: &mut HostContext<'_>) -> i32 {
-    let (base_args, mut path_args) = split_rg_args(ctx.args);
-
-    // Case 1: Pathless invocation. If stdin carries data (e.g. `gh pr list | rg "bug"`)
-    // or cwd is outside mounted workspaces, run piped `rg`. Otherwise treat cwd as the
-    // search target so `cd /work && rg PATTERN` searches the `:cow` workspace.
-    if path_args.is_empty() {
-        let mut stdin_bytes = Vec::new();
-        if let Err(e) = ctx.stdin.read_to_end(&mut stdin_bytes) {
-            let _ = writeln!(ctx.stderr, "cloaksh rg: read stdin failed: {e}");
-            return 2;
-        }
-        if !stdin_bytes.is_empty() || ctx.resolve_mount_path(ctx.cwd).is_none() {
-            return run_piped_rg(ctx, &base_args, &stdin_bytes);
-        }
-        path_args.push(ctx.cwd.to_string());
-    }
-
-    // Resolve all path arguments against mounted host workspaces.
-    let mut resolved_targets: Vec<(String, ResolvedMountPath)> =
-        Vec::with_capacity(path_args.len());
-    for raw in &path_args {
-        match ctx.resolve_mount_path(raw) {
-            Some(r) => resolved_targets.push((raw.clone(), r)),
-            None => {
-                let _ = writeln!(
-                    ctx.stderr,
-                    "cloaksh rg: path {raw:?} is outside mounted host workspaces"
-                );
-                return 2;
-            }
-        }
-    }
-
-    let mut any_match = false;
-    let mut had_error = false;
-    let multiple_targets = resolved_targets.len() > 1;
-
-    for (raw_arg, target) in &resolved_targets {
-        let diff = if target.copy_on_write {
-            ctx.workspace_diff(&target.guest_mount)
-        } else {
-            None
-        };
-
-        let Some(diff) = diff.filter(|d| !d.is_empty()) else {
-            // Fast path: unmodified host path or non-cow mount -> run native `rg` directly.
-            let mut args = base_args.clone();
-            if multiple_targets {
-                args.push("--with-filename".to_string());
-            }
-            args.push(target.host_path.to_string_lossy().into_owned());
-            match run_rg_capture(&args, None) {
-                Ok((code, out, err)) => {
-                    let rewritten = rewrite_prefix(
-                        &out,
-                        &target.host_root.to_string_lossy(),
-                        target.guest_mount.trim_end_matches('/'),
-                    );
-                    let _ = ctx.stdout.write_all(&rewritten);
-                    let _ = ctx.stderr.write_all(&err);
-                    if code == 0 {
-                        any_match = true;
-                    } else if code != 1 {
-                        had_error = true;
-                    }
-                }
-                Err(_) => return fallback_rg_error(ctx),
-            }
-            continue;
-        };
-
-        let deleted_set: HashSet<&str> = diff.deleted.iter().map(String::as_str).collect();
-        let staged_set: HashSet<&str> = diff
-            .created
-            .iter()
-            .chain(diff.modified.iter())
-            .map(String::as_str)
-            .collect();
-
-        // Check if the target itself is a deleted path.
-        if !target.rel_path.is_empty() && deleted_set.contains(target.rel_path.as_str()) {
-            let _ = writeln!(ctx.stderr, "rg: {raw_arg}: No such file or directory");
-            had_error = true;
-            continue;
-        }
-
-        // Check if the target is a single staged file (created or modified).
-        if !target.rel_path.is_empty()
-            && staged_set.contains(target.rel_path.as_str())
-            && let Some(bytes) = ctx.read_workspace_file(&target.guest_mount, &target.rel_path)
-        {
-            let Ok(tmp) = tempfile::tempdir() else {
-                had_error = true;
-                continue;
-            };
-            let dst = tmp.path().join(&target.rel_path);
-            if let Some(parent) = dst.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if std::fs::write(&dst, &bytes).is_err() {
-                had_error = true;
-                continue;
-            }
-            let mut args = base_args.clone();
-            if multiple_targets {
-                args.push("--with-filename".to_string());
-            }
-            args.push(dst.to_string_lossy().into_owned());
-            match run_rg_capture(&args, None) {
-                Ok((code, out, err)) => {
-                    let rewritten = rewrite_prefix(
-                        &out,
-                        &tmp.path().to_string_lossy(),
-                        target.guest_mount.trim_end_matches('/'),
-                    );
-                    let _ = ctx.stdout.write_all(&rewritten);
-                    let _ = ctx.stderr.write_all(&err);
-                    if code == 0 {
-                        any_match = true;
-                    } else if code != 1 {
-                        had_error = true;
-                    }
-                }
-                Err(_) => return fallback_rg_error(ctx),
-            }
-            continue;
-        }
-
-        // Check if the target is an unmodified single host file (neither dir nor staged).
-        if target.host_path.is_file() {
-            let mut args = base_args.clone();
-            if multiple_targets {
-                args.push("--with-filename".to_string());
-            }
-            args.push(target.host_path.to_string_lossy().into_owned());
-            match run_rg_capture(&args, None) {
-                Ok((code, out, err)) => {
-                    let rewritten = rewrite_prefix(
-                        &out,
-                        &target.host_root.to_string_lossy(),
-                        target.guest_mount.trim_end_matches('/'),
-                    );
-                    let _ = ctx.stdout.write_all(&rewritten);
-                    let _ = ctx.stderr.write_all(&err);
-                    if code == 0 {
-                        any_match = true;
-                    } else if code != 1 {
-                        had_error = true;
-                    }
-                }
-                Err(_) => return fallback_rg_error(ctx),
-            }
-            continue;
-        }
-
-        // Directory target (host dir + staged :cow overlay):
-        // 1) Scan host directory with cwd = target.host_path so `!/<sub_rel>` globs anchor cleanly.
-        let target_prefix = if target.rel_path.is_empty() {
-            String::new()
-        } else {
-            format!("{}/", target.rel_path.trim_end_matches('/'))
-        };
-        let target_guest_dir = if target.rel_path.is_empty() {
-            target.guest_mount.trim_end_matches('/').to_string()
-        } else {
-            format!(
-                "{}/{}",
-                target.guest_mount.trim_end_matches('/'),
-                target.rel_path.trim_end_matches('/')
-            )
-        };
-
-        if target.host_path.is_dir() {
-            let mut exclude_args = Vec::new();
-            for p in diff
-                .deleted
-                .iter()
-                .chain(diff.modified.iter())
-                .chain(diff.created.iter())
-            {
-                if let Some(sub) = strip_target_prefix(p, &target_prefix) {
-                    let esc = escape_rg_glob(sub);
-                    exclude_args.push("--glob".to_string());
-                    exclude_args.push(format!("!/{esc}"));
-                    exclude_args.push("--glob".to_string());
-                    exclude_args.push(format!("!/{esc}/**"));
-                }
-            }
-            let mut host_args = Vec::with_capacity(base_args.len() + exclude_args.len() + 2);
-            host_args.push("--with-filename".to_string());
-            if let Some(dd_idx) = base_args.iter().position(|a| a == "--") {
-                host_args.extend(base_args[..dd_idx].iter().cloned());
-                host_args.extend(exclude_args);
-                host_args.extend(base_args[dd_idx..].iter().cloned());
-            } else {
-                host_args.extend(base_args.iter().cloned());
-                host_args.extend(exclude_args);
-            }
-            host_args.push(".".to_string());
-            match run_rg_capture(&host_args, Some(&target.host_path)) {
-                Ok((code, out, err)) => {
-                    let rewritten = rewrite_dot_prefix(&out, &target_guest_dir);
-                    let _ = ctx.stdout.write_all(&rewritten);
-                    let _ = ctx.stderr.write_all(&err);
-                    if code == 0 {
-                        any_match = true;
-                    } else if code != 1 {
-                        had_error = true;
-                    }
-                }
-                Err(_) => return fallback_rg_error(ctx),
-            }
-        }
-
-        // 2) Materialize only dirty/created staged files under `target` into a tiny tempdir and scan once.
-        let Ok(overlay_tmp) = tempfile::tempdir() else {
-            had_error = true;
-            continue;
-        };
-        let mut staged_count = 0usize;
-        for rel in diff.created.iter().chain(diff.modified.iter()) {
-            if strip_target_prefix(rel, &target_prefix).is_none() {
-                continue;
-            }
-            if let Some(bytes) = ctx.read_workspace_file(&target.guest_mount, rel) {
-                let dst = overlay_tmp.path().join(rel);
-                if let Some(parent) = dst.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if std::fs::write(&dst, &bytes).is_ok() {
-                    staged_count += 1;
-                }
-            }
-        }
-        if staged_count > 0 {
-            let scan_root = if target.rel_path.is_empty() {
-                overlay_tmp.path().to_path_buf()
-            } else {
-                overlay_tmp.path().join(&target.rel_path)
-            };
-            let mut overlay_args = Vec::with_capacity(base_args.len() + 2);
-            overlay_args.push("--with-filename".to_string());
-            overlay_args.extend(base_args.iter().cloned());
-            overlay_args.push(scan_root.to_string_lossy().into_owned());
-            match run_rg_capture(&overlay_args, None) {
-                Ok((code, out, err)) => {
-                    let rewritten = rewrite_prefix(
-                        &out,
-                        &overlay_tmp.path().to_string_lossy(),
-                        target.guest_mount.trim_end_matches('/'),
-                    );
-                    let _ = ctx.stdout.write_all(&rewritten);
-                    let _ = ctx.stderr.write_all(&err);
-                    if code == 0 {
-                        any_match = true;
-                    } else if code != 1 {
-                        had_error = true;
-                    }
-                }
-                Err(_) => return fallback_rg_error(ctx),
-            }
-        }
-    }
-
-    if had_error {
-        2
-    } else if any_match {
-        0
-    } else {
-        1
-    }
-}
-
-fn escape_rg_glob(path: &str) -> String {
-    let mut escaped = String::with_capacity(path.len());
-    for ch in path.chars() {
-        if matches!(ch, '[' | ']' | '{' | '}' | '*' | '?' | '\\' | '!') {
-            escaped.push('\\');
-        }
-        escaped.push(ch);
-    }
-    escaped
-}
-
-fn strip_target_prefix<'a>(rel: &'a str, target_prefix: &str) -> Option<&'a str> {
-    if target_prefix.is_empty() {
-        Some(rel)
-    } else {
-        rel.strip_prefix(target_prefix)
-    }
-}
-
-fn kill_child_process_group(child: &mut std::process::Child) {
+pub(crate) fn kill_child_process_group(child: &mut Child) {
     #[cfg(unix)]
     {
         let pgid = child.id();
         let _ = Command::new("kill")
-            .args(["-KILL", &format!("-{pgid}")])
+            // Without `--`, procps-ng `kill` can ignore a negative process ID and still succeed.
+            .args(["-KILL", "--", &format!("-{pgid}")])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
     }
     let _ = child.kill();
-}
-
-fn rewrite_dot_prefix(bytes: &[u8], guest_dir: &str) -> Vec<u8> {
-    let text = String::from_utf8_lossy(bytes);
-    let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        if let Some(rest) = line.strip_prefix("./") {
-            out.push_str(guest_dir);
-            out.push('/');
-            out.push_str(rest);
-        } else {
-            out.push_str(line);
-        }
-    }
-    out.into_bytes()
-}
-
-fn rewrite_prefix(bytes: &[u8], from_prefix: &str, to_prefix: &str) -> Vec<u8> {
-    let text = String::from_utf8_lossy(bytes);
-    if !text.contains(from_prefix) {
-        return bytes.to_vec();
-    }
-    text.replace(from_prefix, to_prefix).into_bytes()
-}
-
-fn run_rg_capture(args: &[String], cwd: Option<&Path>) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
-    let mut cmd = Command::new("rg");
-    cmd.args(args);
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let out = cmd.output()?;
-    Ok((out.status.code().unwrap_or(2), out.stdout, out.stderr))
-}
-
-fn run_piped_rg(ctx: &mut HostContext<'_>, base_args: &[String], stdin_bytes: &[u8]) -> i32 {
-    let mut cmd = Command::new("rg");
-    cmd.args(base_args);
-    if let Some(host_cwd) = ctx.resolve_host_path(ctx.cwd)
-        && host_cwd.is_dir()
-    {
-        cmd.current_dir(host_cwd);
-    }
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    match cmd.spawn() {
-        Ok(mut child) => {
-            if let Some(mut child_stdin) = child.stdin.take() {
-                let _ = child_stdin.write_all(stdin_bytes);
-            }
-            match child.wait_with_output() {
-                Ok(output) => {
-                    let _ = ctx.stdout.write_all(&output.stdout);
-                    let _ = ctx.stderr.write_all(&output.stderr);
-                    output.status.code().unwrap_or(1)
-                }
-                Err(e) => {
-                    let _ = writeln!(ctx.stderr, "cloaksh rg: wait failed: {e}");
-                    2
-                }
-            }
-        }
-        Err(_) => {
-            // Pure-Rust fallback for piped substring search when host lacks `rg`.
-            let Some(pattern) = ctx.args.iter().find(|a| !a.starts_with('-')) else {
-                let _ = writeln!(ctx.stderr, "rg: missing pattern");
-                return 2;
-            };
-            let input = String::from_utf8_lossy(stdin_bytes);
-            let mut matched = false;
-            for line in input.lines() {
-                if line.contains(pattern.as_str()) {
-                    let _ = writeln!(ctx.stdout, "{line}");
-                    matched = true;
-                }
-            }
-            if matched { 0 } else { 1 }
-        }
-    }
-}
-
-fn fallback_rg_error(ctx: &mut HostContext<'_>) -> i32 {
-    let _ = writeln!(ctx.stderr, "cloaksh rg: host `rg` binary not found in PATH");
-    127
 }
 
 #[cfg(test)]
@@ -923,25 +579,6 @@ mod tests {
     }
 
     #[test]
-    fn split_rg_args_handles_flags_and_paths() {
-        let args: Vec<String> = ["-i", "-C", "2", "bug", "/work/a.txt", "/work/b.txt"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let (base, paths) = split_rg_args(&args);
-        assert_eq!(base, vec!["-i", "-C", "2", "bug"]);
-        assert_eq!(paths, vec!["/work/a.txt", "/work/b.txt"]);
-
-        let args_e: Vec<String> = ["-e", "foo", "/work"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let (base_e, paths_e) = split_rg_args(&args_e);
-        assert_eq!(base_e, vec!["-e", "foo"]);
-        assert_eq!(paths_e, vec!["/work"]);
-    }
-
-    #[test]
     fn host_command_spec_debug_redacts_secrets() {
         let secret = "ghp_super_secret_token_value_12345";
         let spec = HostCommandSpec::new("gh").with_secret_env("GH_TOKEN", secret);
@@ -954,10 +591,96 @@ mod tests {
         assert!(debug_str.contains("<redacted>"));
     }
 
+    fn denies(policy: &SubcommandPolicy, line: &str) -> bool {
+        let args: Vec<String> = line.split(' ').map(String::from).collect();
+        policy.check(&args).is_err()
+    }
+
     #[test]
-    fn escape_rg_glob_escapes_metacharacters() {
-        assert_eq!(escape_rg_glob("b[1].txt"), r"b\[1\].txt");
-        assert_eq!(escape_rg_glob("dir/{a,b}*?!\\c"), r"dir/\{a,b\}\*\?\!\\c");
-        assert_eq!(escape_rg_glob("plain/file.rs"), "plain/file.rs");
+    fn deny_rules_see_through_interleaved_options() {
+        let p = SubcommandPolicy::new().deny(["repo", "delete"]);
+        for line in [
+            "repo delete x",
+            "-R org/x repo delete",
+            "--repo=org/x repo delete",
+            "repo --yes delete",
+            "repo -R org/x --yes delete x",
+        ] {
+            assert!(denies(&p, line), "{line}");
+        }
+        for line in ["repo view", "pr list --search repo delete", "repo", "-R"] {
+            assert!(!denies(&p, line), "{line}");
+        }
+    }
+
+    #[cfg(unix)]
+    mod streaming {
+        use super::super::*;
+        use std::sync::Weak;
+        use std::time::Instant;
+
+        fn run(
+            script: &str,
+            stdin: &mut (dyn Read + Send),
+            cancel_ms: Option<u64>,
+        ) -> (i32, String) {
+            let cancel = CancellationToken::new();
+            if let Some(ms) = cancel_ms {
+                let cancel = cancel.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    cancel.trigger(15);
+                });
+            }
+            let mut stdout = Vec::new();
+            let mut ctx = HostContext {
+                program: "sh",
+                args: &[],
+                cwd: "/",
+                guest_env: &BTreeMap::new(),
+                pid: 1,
+                ppid: 1,
+                uid: 0,
+                gid: 0,
+                stdin,
+                stdout: &mut stdout,
+                stderr: &mut std::io::sink(),
+                workspaces: &[],
+                vm: Weak::new(),
+                cancel,
+                stdin_closer: None,
+            };
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]);
+            let code = stream_child(&mut ctx, cmd, b"first ").unwrap();
+            (code, String::from_utf8(stdout).unwrap())
+        }
+
+        #[test]
+        fn child_receives_all_input_and_reports_its_status() {
+            let (code, out) = run("cat; exit 7", &mut &b"second"[..], None);
+            assert_eq!((code, out.as_str()), (7, "first second"));
+            assert_eq!(run("kill -9 $$", &mut std::io::empty(), None).0, 137);
+        }
+
+        #[test]
+        fn failed_stdin_does_not_look_like_success() {
+            struct Broken;
+            impl Read for Broken {
+                fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                    Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+                }
+            }
+            let (code, out) = run("cat >/dev/null; echo done", &mut Broken, None);
+            assert_eq!((code, out.as_str()), (1, ""));
+        }
+
+        #[test]
+        fn background_output_holders_stay_cancellable() {
+            let start = Instant::now();
+            let (code, _) = run("sleep 20 & exit 0", &mut std::io::empty(), Some(100));
+            assert_eq!(code, 143);
+            assert!(start.elapsed() < Duration::from_secs(10));
+        }
     }
 }

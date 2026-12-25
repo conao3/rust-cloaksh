@@ -67,6 +67,13 @@ Host directory untouched before commit: true
 - **Signal propagation**: Guest `SIGINT` / `SIGTERM` / `SIGHUP` (such as `timeout 1 ...`) propagates to the host `CancellationToken` and terminates wrapped host child process groups immediately.
 - **Fast rollback and branching**: Per-command snapshots support `undo(n)` and `fork()` across both `:cow` workspaces (`WorkspaceFast`, ~5-45 ms) and full guest RAM + `:cow` (`FullRam`, ~74-194 ms).
 
+### Security boundaries
+
+- Prefer `allow` rules in a `SubcommandPolicy`. Deny rules see through leading and interleaved options, but a deny-only policy permits every other subcommand.
+- The `rg` bridge searches only inside mounts. It rejects unknown options and options that name host programs or files or follow symlinks: `--pre`, `--hostname-bin`, `-z`/`--search-zip`, `-f`/`--file`, `--ignore-file`, and `-L`/`--follow`. `--debug` and `--trace` are rejected because they reveal host paths.
+- Guest paths that leave a mount through a host symlink do not resolve to a host path.
+- A wrapped host command sees the host directory, not staged `:cow` edits, and can write to it.
+
 ## Architecture
 
 ```text
@@ -77,7 +84,7 @@ Host directory untouched before commit: true
 |           |            |            |                                |
 |     /usr/bin/gh   /usr/bin/rg   9P2000.L :cow overlay                |
 |           \            /                                             |
-|     #!/usr/lib/cloaksh/cloak-bridge (66 KiB static aarch64-musl ELF) |
+|     #!/usr/lib/cloaksh/cloak-bridge (65 KiB static aarch64-musl ELF) |
 +------------|----------|----------------------------------------------+
              | AF_VSOCK (CID 2, port 4242, framed stream + signals)
 +------------v----------v----------------------------------------------+
@@ -150,6 +157,13 @@ The REPL shows its prompt only when both stdin and stdout are terminals.
 Built-in commands use exact names; `:undo` defaults to one step, but rejects
 zero or malformed counts rather than undoing anything. Use `:diff` to review
 staged changes before `:commit` writes them back to the host.
+
+`undo` restores the staged state of a `:cow` workspace. It does not revert files
+that `:commit` has already written to the host.
+
+The sample host commands are the native `rg` bridge and a mock `gh` that returns
+fixed data; the mock reads its token from `CLOAK_GH_TOKEN`. Use
+`--sample-tools=false` to start without them, and the library API to wrap real CLIs.
 
 `exec` forwards the guest's exit status. If the command was terminated by a
 signal, it returns 128 plus the signal number.

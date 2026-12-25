@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -15,8 +19,11 @@ jobs:
   check:
     name: Build, Clippy, Unit & Packaging
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - name: Install the Rust toolchain
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2.9.3
@@ -25,15 +32,18 @@ jobs:
       - name: Run clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Run unit tests
-        run: cargo test --locked --lib
+        run: cargo test --locked --lib --bins
       - name: Verify crate packaging
         run: cargo package --locked --list
 
   e2e:
     name: Live VM E2E Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - name: Install the Rust toolchain
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2.9.3
@@ -41,7 +51,8 @@ jobs:
         uses: actions/cache@v6.1.0
         with:
           path: ~/.cache/unkernel-rs
-          key: unkernel-rs-artifacts-v1
+          key: unkernel-rs-artifacts-${{ hashFiles('Cargo.lock') }}
+          restore-keys: unkernel-rs-artifacts-
       - name: Install ripgrep
         run: sudo apt-get update && sudo apt-get install -y ripgrep
       - name: Run E2E tests

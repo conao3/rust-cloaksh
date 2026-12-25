@@ -10,14 +10,24 @@
 //! 5. MCP JSON-RPC 2.0 stdio server end-to-end (`initialize`, `tools/list`, `cloak_exec`, `cloak_undo`, `cloak_diff`)
 
 use cloaksh::{
-    CloakConfig, CloakMcpServer, CloakShell, HostCommandSpec, McpBridgeConfig, SnapshotMode,
-    SubcommandPolicy, host_command_program, native_rg_program, sample_gh_program,
+    CloakConfig, CloakMcpServer, CloakShell, HostCommandSpec, McpBridgeConfig, RegisteredProgram,
+    SnapshotMode, SubcommandPolicy, host_command_program, native_rg_program, sample_gh_program,
 };
 use serde_json::{Value, json};
 use std::io::BufReader;
 use std::time::Instant;
 
 const HOST_SECRET: &str = "ghp_CLOAK_HOST_ONLY_SECRET_DO_NOT_LEAK_429183";
+
+/// Default configuration. `CLOAKSH_E2E_DISTRO` selects another distro image; `none` boots the
+/// BusyBox userland bundled with the kernel, which needs no image download.
+fn base_config() -> CloakConfig {
+    let mut cfg = CloakConfig::default();
+    if let Ok(distro) = std::env::var("CLOAKSH_E2E_DISTRO") {
+        cfg.vm.distro = Some(distro);
+    }
+    cfg
+}
 
 #[test]
 fn e2e_pipe_composition_secrets_policy_and_cow_lifecycle() {
@@ -26,7 +36,7 @@ fn e2e_pipe_composition_secrets_policy_and_cow_lifecycle() {
         .expect("seed host file");
 
     let t_boot = Instant::now();
-    let cfg = CloakConfig::default()
+    let cfg = base_config()
         .with_cow_mount(host_dir.path(), "/work")
         .with_snapshot_mode(SnapshotMode::WorkspaceFast)
         .with_program(sample_gh_program(HOST_SECRET).expect("sample_gh"))
@@ -179,7 +189,7 @@ fn e2e_undo_fast_workspace_and_full_ram_and_fork_benchmarks() {
         .expect("seed keep.txt");
 
     // --- Part A: WorkspaceFast mode (in-place :cow snapshot + undo) ---
-    let cfg_fast = CloakConfig::default()
+    let cfg_fast = base_config()
         .with_cow_mount(host_dir.path(), "/work")
         .with_snapshot_mode(SnapshotMode::WorkspaceFast)
         .with_program(sample_gh_program(HOST_SECRET).unwrap());
@@ -234,7 +244,7 @@ fn e2e_undo_fast_workspace_and_full_ram_and_fork_benchmarks() {
     sh_fast.shutdown();
 
     // --- Part B: FullRam mode (RamSnapshot + kw_resume + :cow replay + fork) ---
-    let cfg_ram = CloakConfig::default()
+    let cfg_ram = base_config()
         .with_cow_mount(host_dir.path(), "/work")
         .with_snapshot_mode(SnapshotMode::FullRam)
         .with_program(sample_gh_program(HOST_SECRET).unwrap());
@@ -309,7 +319,7 @@ fn e2e_mcp_server_stdio_roundtrip() {
     let host_dir = tempfile::tempdir().expect("tempdir for mcp");
     std::fs::write(host_dir.path().join("app.txt"), "v1\n").unwrap();
 
-    let cfg = CloakConfig::default()
+    let cfg = base_config()
         .with_cow_mount(host_dir.path(), "/work")
         .with_snapshot_mode(SnapshotMode::WorkspaceFast)
         .with_program(sample_gh_program(HOST_SECRET).unwrap())
@@ -377,7 +387,7 @@ fn bench_native_host_rg_vs_guest_emulated_grep_and_clean_undo() {
     }
     std::fs::write(host_dir.path().join("corpus.log"), &big).expect("write 5MB corpus");
 
-    let cfg = CloakConfig::default()
+    let cfg = base_config()
         .with_cow_mount(host_dir.path(), "/work")
         .with_snapshot_mode(SnapshotMode::WorkspaceFast)
         .with_program(native_rg_program().unwrap());
@@ -430,7 +440,7 @@ fn e2e_cow_aware_native_rg() {
     .unwrap();
     std::fs::write(host_dir.path().join("b[1].txt"), "STALE_BRACKET_TOKEN\n").unwrap();
 
-    let cfg = CloakConfig::default()
+    let cfg = base_config()
         .with_cow_mount(host_dir.path(), "/work")
         .with_snapshot_mode(SnapshotMode::Manual)
         .with_program(native_rg_program().unwrap());
@@ -578,7 +588,7 @@ esac
         .with_secret_env("MYCLI_SECRET", wrapper_secret)
         .with_description("Wrapped real host CLI with host-only MYCLI_SECRET");
 
-    let cfg = CloakConfig::default()
+    let cfg = base_config()
         .with_snapshot_mode(SnapshotMode::Manual)
         .with_program(host_command_program("mycli", spec).unwrap());
 
@@ -612,6 +622,18 @@ esac
     assert!(
         elapsed_ms < 5_000.0,
         "expected SIGTERM cancellation in ~1s, took {elapsed_ms:.1}ms"
+    );
+
+    // A finished host command does not wait for the guest to close stdin.
+    let t_open = Instant::now();
+    let open_out = sh
+        .exec("mkfifo /tmp/f; sleep 20 > /tmp/f & mycli status < /tmp/f; kill %1")
+        .unwrap();
+    assert!(open_out.stdout.contains("host_cli_ok"));
+    assert!(
+        t_open.elapsed().as_secs_f64() < 10.0,
+        "host command waited for guest stdin: {:?}",
+        t_open.elapsed()
     );
 
     // 5. Stdin back-pressure must not block signal propagation (both `yes` and high-volume `dd`).
@@ -713,7 +735,7 @@ for line in sys.stdin:
     let work_dir = host_dir.path().join("work");
     std::fs::create_dir_all(&work_dir).unwrap();
 
-    let cfg = CloakConfig::default()
+    let cfg = base_config()
         .with_cow_mount(&work_dir, "/work")
         .with_snapshot_mode(SnapshotMode::Manual);
 
@@ -760,7 +782,7 @@ fn e2e_dynamic_mount_survives_full_ram_undo() {
     let extra_dir = tempfile::tempdir().expect("tempdir for dynamic mount");
     std::fs::write(extra_dir.path().join("seed.txt"), "seed\n").unwrap();
 
-    let cfg = CloakConfig::default().with_snapshot_mode(SnapshotMode::FullRam);
+    let cfg = base_config().with_snapshot_mode(SnapshotMode::FullRam);
     let mut sh = CloakShell::boot(cfg).expect("boot FullRam shell");
 
     sh.mount_cow(extra_dir.path(), "/extra")
@@ -791,7 +813,7 @@ fn e2e_undo_preserves_exec_mode_and_symlinks() {
     let host_dir = tempfile::tempdir().expect("tempdir for undo mode/symlink");
     std::fs::write(host_dir.path().join("keep.txt"), "keep\n").unwrap();
 
-    let cfg = CloakConfig::default()
+    let cfg = base_config()
         .with_cow_mount(host_dir.path(), "/work")
         .with_snapshot_mode(SnapshotMode::WorkspaceFast);
     let mut sh = CloakShell::boot(cfg).expect("boot WorkspaceFast shell");
@@ -917,7 +939,7 @@ for line in sys.stdin:
     )
     .unwrap();
 
-    let cfg = CloakConfig::default().with_snapshot_mode(SnapshotMode::Manual);
+    let cfg = base_config().with_snapshot_mode(SnapshotMode::Manual);
     let mut sh = CloakShell::boot(cfg).expect("boot shell for MCP edge-case test");
 
     let mcp_cfg =
@@ -962,5 +984,161 @@ for line in sys.stdin:
     assert_eq!(probe.exit_code, Some(0), "stderr={}", probe.stderr);
     assert_eq!(probe.stdout.trim(), "code:-32601");
 
+    sh.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_native_rg_cannot_leave_the_workspace() {
+    use std::os::unix::fs::symlink;
+
+    let outside = tempfile::tempdir().expect("tempdir outside the workspace");
+    let secret_file = outside.path().join("secret.txt");
+    std::fs::write(&secret_file, "HOST_FILE_CONTENT\n").unwrap();
+    let marker = outside.path().join("marker");
+    let host_dir = tempfile::tempdir().expect("tempdir for rg confinement");
+    std::fs::create_dir(host_dir.path().join("src")).unwrap();
+    std::fs::write(host_dir.path().join("src/a.rs"), "needle\n").unwrap();
+    std::fs::write(host_dir.path().join("b.txt"), "needle\n").unwrap();
+    symlink(outside.path(), host_dir.path().join("escape")).unwrap();
+    symlink("src", host_dir.path().join("alias")).unwrap();
+
+    let cfg = base_config()
+        .with_cow_mount(host_dir.path(), "/work")
+        .with_snapshot_mode(SnapshotMode::Manual)
+        .with_program(native_rg_program().unwrap());
+    let mut sh = CloakShell::boot(cfg).expect("boot rg confinement shell");
+
+    let secret = secret_file.display();
+    let script = format!("printf '#!/bin/sh\\ntouch {}\\n'", marker.display());
+    // Run against both an unmodified and a modified workspace.
+    for setup in ["true", "echo needle > /work/src/new.rs; rm /work/b.txt"] {
+        sh.exec(setup).unwrap();
+        for cmd in [
+            format!("rg -e. {secret}"),
+            format!("rg -ie. {secret}"),
+            format!("rg . {secret}"),
+            format!("rg --files {}", outside.path().display()),
+            format!("rg -f {secret} /work"),
+            "rg . /work/escape/secret.txt".to_string(),
+            "rg . /work/escape".to_string(),
+            "rg -L . /work".to_string(),
+            "rg -z needle /work".to_string(),
+            format!("rg --pre '{}' needle /work", marker.display()),
+            "rg --pre=touch needle /work".to_string(),
+            "cd / && rg --files".to_string(),
+            script.clone() + " > /tmp/x; rg --hostname-bin /tmp/x needle /work",
+        ] {
+            let out = sh.exec(&cmd).unwrap();
+            assert_eq!(out.exit_code, Some(2), "{cmd}: {}", out.stdout);
+            assert_eq!(out.stdout, "", "{cmd}");
+            assert!(!out.stderr.contains("HOST_FILE_CONTENT"), "{cmd}");
+        }
+    }
+    assert!(!marker.exists());
+
+    // Paths, globs, and messages use the guest view of the workspace.
+    for (cmd, expected) in [
+        (
+            "rg --files --sort path /work/src",
+            "/work/src/a.rs\n/work/src/new.rs",
+        ),
+        ("rg -l needle /work -g 'src/a*'", "/work/src/a.rs"),
+        ("rg -l needle src -g 'src/n*'", "/work/src/new.rs"),
+        (
+            "rg -c needle /work/alias/new.rs /work/alias/a.rs",
+            "/work/src/new.rs:1\n/work/src/a.rs:1",
+        ),
+        (
+            "rg needle -- src/a.rs src/new.rs",
+            "/work/src/a.rs:needle\n/work/src/new.rs:needle",
+        ),
+        ("rg needle src/new.rs", "needle"),
+        ("printf 'x\\nneedle\\n' | rg -n needle -", "2:needle"),
+        ("yes needle | rg -m1 needle", "needle"),
+    ] {
+        let out = sh.exec(cmd).unwrap();
+        assert_eq!(out.exit_code, Some(0), "{cmd}: {}", out.stderr);
+        assert_eq!(out.stdout.trim_end(), expected, "{cmd}");
+    }
+    let missing = sh.exec("rg needle /work/absent").unwrap();
+    assert_eq!(missing.exit_code, Some(2));
+    assert!(missing.stderr.contains("/work/absent: No such file"));
+    let bad = sh.exec("rg '(' /work; rg -t nope x /work").unwrap();
+    let host_root = host_dir.path().to_string_lossy();
+    assert!(!bad.stderr.contains(host_root.as_ref()), "{}", bad.stderr);
+
+    sh.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn e2e_undo_handles_large_change_sets_and_long_paths() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let host_dir = tempfile::tempdir().expect("tempdir for large undo");
+    let private = host_dir.path().join("private");
+    std::fs::create_dir(&private).unwrap();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let name = "n".repeat(100);
+    let many = host_dir.path().join("many");
+    std::fs::create_dir(&many).unwrap();
+    for i in 0..1500 {
+        std::fs::write(many.join(format!("{name}{i}")), "").unwrap();
+    }
+    let cfg = base_config()
+        .with_cow_mount(host_dir.path(), "/work")
+        .with_snapshot_mode(SnapshotMode::WorkspaceFast);
+    let mut sh = CloakShell::boot(cfg).expect("boot large undo shell");
+    assert!(sh.mount_cow(host_dir.path(), "/work/").is_err());
+
+    let part = "d".repeat(90);
+    let long_dir = format!("{part}/{part}/{part}");
+    let setup = sh
+        .exec(&format!(
+            "rm -r many && mkdir -p {long_dir} && echo deep > {long_dir}/{name} \
+             && ln -s {long_dir} link && echo x > private/new && chmod 600 private/new \
+             && echo dash > ./-dash && chmod 755 ./-dash"
+        ))
+        .unwrap();
+    assert_eq!(setup.exit_code, Some(0), "stderr={}", setup.stderr);
+    sh.exec("rm -rf /work/*").expect("snapshot of many paths");
+    sh.undo().expect("undo with many and long paths");
+
+    let check = sh
+        .exec(&format!(
+            "cat {long_dir}/{name} && readlink link && ls | wc -l \
+             && stat -c %a private private/new ./-dash"
+        ))
+        .unwrap();
+    assert_eq!(check.exit_code, Some(0), "stderr={}", check.stderr);
+    assert_eq!(
+        check.stdout.split_whitespace().collect::<Vec<_>>(),
+        ["deep", &long_dir, "4", "700", "600", "755"]
+    );
+    sh.shutdown();
+}
+
+#[test]
+fn e2e_many_host_programs_are_installed() {
+    let mut cfg = base_config().with_snapshot_mode(SnapshotMode::Manual);
+    for i in 0..300 {
+        let name = format!("tool-{i:03}-{}", "x".repeat(100));
+        cfg = cfg.with_program(
+            RegisteredProgram::new(name, move |ctx| {
+                let _ = writeln!(ctx.stdout, "{i}");
+                0
+            })
+            .unwrap(),
+        );
+    }
+    let mut sh = CloakShell::boot(cfg).expect("boot with many programs");
+    let out = sh
+        .exec("ls /usr/bin/tool-* | wc -l; /usr/bin/tool-000-x*; /usr/bin/tool-299-x*")
+        .unwrap();
+    assert_eq!(
+        out.stdout.split_whitespace().collect::<Vec<_>>(),
+        ["300", "0", "299"]
+    );
     sh.shutdown();
 }

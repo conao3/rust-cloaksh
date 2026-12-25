@@ -17,7 +17,7 @@
           inherit (cargoToml.package) version;
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
-          cargoTestFlags = [ "--lib" ];
+          cargoTestFlags = [ "--lib" "--bins" ];
           meta = {
             description = cargoToml.package.description;
             homepage = cargoToml.package.repository;
@@ -35,6 +35,7 @@
             pkgs.gcc
             pkgs.gnumake
             pkgs.ripgrep
+            pkgs.python3
           ];
           CROSS_CC = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux
             "${pkgs.pkgsCross.aarch64-multiplatform-musl.stdenv.cc}/bin/aarch64-unknown-linux-musl-gcc";

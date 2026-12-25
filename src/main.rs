@@ -40,8 +40,17 @@ struct Cli {
     #[arg(long, global = true)]
     offline: bool,
 
-    /// Enable built-in sample host commands (`gh` with host-only token and native `rg`).
-    #[arg(long = "sample-tools", default_value_t = true, global = true)]
+    /// Provide the sample host commands: a mock `gh` and the native `rg` bridge
+    /// (disable with `--sample-tools=false`).
+    #[arg(
+        long = "sample-tools",
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_value_t = true,
+        default_missing_value = "true",
+        global = true
+    )]
     sample_tools: bool,
 
     #[command(subcommand)]
@@ -283,6 +292,20 @@ fn run_repl(cfg: CloakConfig) -> cloaksh::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sample_tools_can_be_disabled() {
+        for (args, expected) in [
+            (&["cloaksh", "repl"][..], true),
+            (&["cloaksh", "--sample-tools", "repl"], true),
+            (&["cloaksh", "--sample-tools=false", "repl"], false),
+            (&["cloaksh", "exec", "--sample-tools=false", "ls"], false),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(cli.sample_tools, expected, "{args:?}");
+            assert_eq!(build_config(&cli).unwrap().programs.is_empty(), !expected);
+        }
+    }
 
     #[test]
     fn repl_parses_exact_builtins_without_touching_shell_input() {

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use unkernel_rs::{Vm, VsockStream, WorkspaceDiff};
 
 /// Embedded static `aarch64-linux-musl` guest bridge binary.
@@ -108,11 +108,15 @@ pub struct HostContext<'a> {
     pub(crate) workspaces: &'a [WorkspaceMapping],
     pub(crate) vm: Weak<Vm>,
     pub(crate) cancel: CancellationToken,
+    pub(crate) stdin_closer: Option<StdinCloser>,
 }
 
 impl<'a> HostContext<'a> {
     /// Resolve a guest path (absolute or relative to `self.cwd`) onto a mounted host directory,
-    /// returning both mount metadata and host path, rejecting `..` traversal outside mount roots.
+    /// returning both mount metadata and host path.
+    ///
+    /// The most specific mount wins when mounts are nested. Returns `None` for paths outside
+    /// every mount, including paths that leave the mount root through a host-side symlink.
     pub fn resolve_mount_path(&self, guest_path: &str) -> Option<ResolvedMountPath> {
         let abs = if guest_path.starts_with('/') {
             normalize_posix_path(guest_path)
@@ -120,28 +124,29 @@ impl<'a> HostContext<'a> {
             let joined = format!("{}/{}", self.cwd.trim_end_matches('/'), guest_path);
             normalize_posix_path(&joined)
         };
-        for m in self.workspaces {
-            let mount = m.guest_path.trim_end_matches('/');
-            if abs == mount {
-                return Some(ResolvedMountPath {
-                    guest_mount: m.guest_path.clone(),
-                    host_root: m.host_path.clone(),
-                    rel_path: String::new(),
-                    host_path: m.host_path.clone(),
-                    copy_on_write: m.copy_on_write,
-                });
-            }
-            if let Some(rest) = abs.strip_prefix(&format!("{mount}/")) {
-                return Some(ResolvedMountPath {
-                    guest_mount: m.guest_path.clone(),
-                    host_root: m.host_path.clone(),
-                    rel_path: rest.to_string(),
-                    host_path: m.host_path.join(rest),
-                    copy_on_write: m.copy_on_write,
-                });
-            }
+        let (mount, rel_path) = self
+            .workspaces
+            .iter()
+            .filter_map(|m| {
+                let rel = strip_mount(&abs, &normalize_posix_path(&m.guest_path))?;
+                Some((m, rel.to_string()))
+            })
+            .min_by_key(|(_, rel)| rel.len())?;
+        let host_path = if rel_path.is_empty() {
+            mount.host_path.clone()
+        } else {
+            mount.host_path.join(&rel_path)
+        };
+        if !stays_inside(&mount.host_path, &host_path) {
+            return None;
         }
-        None
+        Some(ResolvedMountPath {
+            guest_mount: mount.guest_path.clone(),
+            host_root: mount.host_path.clone(),
+            rel_path,
+            host_path,
+            copy_on_write: mount.copy_on_write,
+        })
     }
 
     /// Resolve a guest path (absolute or relative to `self.cwd`) onto a mounted host directory.
@@ -189,7 +194,28 @@ impl<'a> HostContext<'a> {
     }
 }
 
-fn normalize_posix_path(path: &str) -> String {
+/// Return the part of the normalized path `abs` below the normalized mount point `mount`.
+fn strip_mount<'p>(abs: &'p str, mount: &str) -> Option<&'p str> {
+    let rest = abs.strip_prefix(mount.trim_end_matches('/'))?;
+    if rest.is_empty() {
+        Some(rest)
+    } else {
+        rest.strip_prefix('/')
+    }
+}
+
+/// Check that `path`, after resolving the symlinks in its existing part, is below `root`.
+fn stays_inside(root: &Path, path: &Path) -> bool {
+    let Ok(root) = root.canonicalize() else {
+        return false;
+    };
+    path.ancestors()
+        .find(|p| p.symlink_metadata().is_ok())
+        .and_then(|p| p.canonicalize().ok())
+        .is_some_and(|p| p.starts_with(&root))
+}
+
+pub(crate) fn normalize_posix_path(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for seg in path.split('/') {
         match seg {
@@ -245,11 +271,19 @@ impl RegisteredProgram {
     }
 }
 
+/// Longest file name supported by Linux filesystems.
+const MAX_NAME_BYTES: usize = 255;
+
 /// Validate a program name (either bare command like `"rg"` -> `"/usr/bin/rg"` or absolute path).
 pub fn validate_program_name(name: &str) -> Result<(String, String)> {
-    if name.is_empty() || name.contains('\0') || name.contains('\n') || name.contains('\r') {
+    if name.is_empty() || name.chars().any(char::is_control) {
         return Err(CloakError::InvalidProgram(format!(
             "program name {name:?} cannot be empty or contain control characters"
+        )));
+    }
+    if name.split('/').any(|part| part.len() > MAX_NAME_BYTES) {
+        return Err(CloakError::InvalidProgram(format!(
+            "program name {name:?} exceeds {MAX_NAME_BYTES} bytes"
         )));
     }
     if name.starts_with('/') {
@@ -326,21 +360,59 @@ struct StdinQueueInner {
     spill: Option<std::fs::File>,
     spill_read_pos: u64,
     spill_write_pos: u64,
+    max_spill: u64,
+    /// Input was lost because the spill file is full or unusable.
+    overflowed: bool,
     eof: bool,
     closed_by_reader: bool,
+}
+
+/// Lets a host command stop waiting for guest stdin, for example once its child has exited.
+#[derive(Clone)]
+pub(crate) struct StdinCloser(Arc<StdinQueue>);
+
+impl StdinCloser {
+    pub(crate) fn close(&self) {
+        self.0.close_reader();
+    }
 }
 
 const MAX_STDIN_BUFFER: usize = 512 * 1024;
 const MAX_STDIN_SPILL_BYTES: u64 = 64 * 1024 * 1024;
 
+impl StdinQueueInner {
+    fn append_spill(&mut self, chunk: &[u8]) -> io::Result<()> {
+        let end = self.spill_write_pos.saturating_add(chunk.len() as u64);
+        if end > self.max_spill {
+            return Err(io::Error::from(io::ErrorKind::StorageFull));
+        }
+        if self.spill.is_none() {
+            self.spill = Some(tempfile::tempfile()?);
+            self.spill_read_pos = 0;
+        }
+        if let Some(file) = &mut self.spill {
+            file.seek(SeekFrom::Start(self.spill_write_pos))?;
+            file.write_all(chunk)?;
+        }
+        self.spill_write_pos = end;
+        Ok(())
+    }
+}
+
 impl StdinQueue {
     fn new() -> Arc<Self> {
+        Self::with_max_spill(MAX_STDIN_SPILL_BYTES)
+    }
+
+    fn with_max_spill(max_spill: u64) -> Arc<Self> {
         Arc::new(Self {
             buf: Mutex::new(StdinQueueInner {
                 bytes: VecDeque::new(),
                 spill: None,
                 spill_read_pos: 0,
                 spill_write_pos: 0,
+                max_spill,
+                overflowed: false,
                 eof: false,
                 closed_by_reader: false,
             }),
@@ -349,32 +421,20 @@ impl StdinQueue {
     }
 
     /// Push stdin bytes without ever blocking the vsock rx thread, so `MSG_SIGNAL`
-    /// and `MSG_PIPE_CLOSED` frames are always processed promptly.
+    /// and `MSG_PIPE_CLOSED` frames are always processed promptly. Input beyond the spill
+    /// limit makes the reader fail after the buffered bytes instead of truncating silently.
     fn push(&self, chunk: &[u8]) {
         if chunk.is_empty() {
             return;
         }
         let mut g = self.buf.lock().unwrap();
-        if g.closed_by_reader {
+        if g.closed_by_reader || g.overflowed {
             return;
         }
         if g.spill.is_none() && g.bytes.len().saturating_add(chunk.len()) <= MAX_STDIN_BUFFER {
             g.bytes.extend(chunk);
-        } else if g.spill_write_pos < MAX_STDIN_SPILL_BYTES {
-            let remaining = (MAX_STDIN_SPILL_BYTES - g.spill_write_pos) as usize;
-            let to_write = &chunk[..chunk.len().min(remaining)];
-            if g.spill.is_none() {
-                g.spill = tempfile::tempfile().ok();
-                g.spill_read_pos = 0;
-                g.spill_write_pos = 0;
-            }
-            let write_pos = g.spill_write_pos;
-            if let Some(ref mut file) = g.spill
-                && file.seek(SeekFrom::Start(write_pos)).is_ok()
-                && file.write_all(to_write).is_ok()
-            {
-                g.spill_write_pos = write_pos.saturating_add(to_write.len() as u64);
-            }
+        } else if g.append_spill(chunk).is_err() {
+            g.overflowed = true;
         }
         self.cv.notify_all();
     }
@@ -408,10 +468,7 @@ impl Read for StdinReader {
         let mut g = self.queue.buf.lock().unwrap();
         loop {
             if !g.bytes.is_empty() {
-                let n = out.len().min(g.bytes.len());
-                for dst in out.iter_mut().take(n) {
-                    *dst = g.bytes.pop_front().unwrap();
-                }
+                let n = g.bytes.read(out)?;
                 self.queue.cv.notify_all();
                 return Ok(n);
             }
@@ -434,7 +491,16 @@ impl Read for StdinReader {
                     }
                 }
             }
-            if g.eof || g.closed_by_reader {
+            if g.closed_by_reader {
+                return Ok(0);
+            }
+            if g.overflowed {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "guest stdin exceeded the host buffer limit",
+                ));
+            }
+            if g.eof {
                 return Ok(0);
             }
             g = self.queue.cv.wait(g).unwrap();
@@ -536,13 +602,25 @@ impl Drop for VsockBridgeServer {
     }
 }
 
+/// Time allowed for the guest stub to send `MSG_OPEN` after connecting.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Decode a `MSG_SIGNAL` payload, mapping anything but a valid signal number to `SIGTERM`.
+fn decode_signal(payload: &[u8]) -> i32 {
+    payload
+        .first_chunk::<4>()
+        .map(|bytes| i32::from_le_bytes(*bytes))
+        .filter(|sig| (1..=64).contains(sig))
+        .unwrap_or(15)
+}
+
 fn handle_connection(
     stream: VsockStream,
     registry: ProgramRegistry,
     workspaces: Arc<RwLock<Vec<WorkspaceMapping>>>,
     vm_weak: Weak<Vm>,
 ) {
-    let open = match read_frame(&stream, None) {
+    let open = match read_frame(&stream, Some(Instant::now() + OPEN_TIMEOUT)) {
         Ok((MSG_OPEN, payload)) => match decode_open(&payload) {
             Ok(req) => req,
             Err(err) => {
@@ -557,6 +635,10 @@ fn handle_connection(
                 &format!("cloaksh: expected MSG_OPEN, got frame kind {kind}\n"),
                 126,
             );
+            return;
+        }
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+            let _ = send_error_and_exit(&stream, &format!("cloaksh: {err}\n"), 126);
             return;
         }
         Err(_) => return,
@@ -599,13 +681,7 @@ fn handle_connection(
                         rx_broken.store(true, Ordering::Release);
                     }
                     Ok((MSG_SIGNAL, payload)) => {
-                        let sig = if payload.len() >= 4 {
-                            u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
-                                as i32
-                        } else {
-                            15
-                        };
-                        rx_cancel.trigger(sig);
+                        rx_cancel.trigger(decode_signal(&payload));
                         rx_queue.close_reader();
                         rx_queue.mark_eof();
                     }
@@ -620,8 +696,15 @@ fn handle_connection(
                     }
                 }
             }
-        })
-        .ok();
+        });
+    let rx_thread = match rx_thread {
+        Ok(handle) => handle,
+        Err(err) => {
+            let msg = format!("cloaksh: failed to start stdin reader: {err}\n");
+            let _ = send_error_and_exit(&stream, &msg, 126);
+            return;
+        }
+    };
 
     let tx_lock = Arc::new(Mutex::new(()));
     let mut stdin_reader = StdinReader {
@@ -656,6 +739,7 @@ fn handle_connection(
         workspaces: &ws_snapshot,
         vm: vm_weak,
         cancel,
+        stdin_closer: Some(StdinCloser(stdin_queue)),
     };
 
     let exit_code =
@@ -676,11 +760,8 @@ fn handle_connection(
         let _ = write_exit(&stream, exit_code, None);
     }
     stream.shutdown_write();
-    // Wait briefly for guest to close after receiving MSG_EXIT, then close unconditionally.
     stream.close();
-    if let Some(t) = rx_thread {
-        let _ = t.join();
-    }
+    let _ = rx_thread.join();
 }
 
 fn send_error_and_exit(stream: &VsockStream, msg: &str, code: i32) -> io::Result<()> {
@@ -711,5 +792,107 @@ mod tests {
         assert_eq!(got.len(), MAX_STDIN_BUFFER + 64 * 1024);
         assert!(got[..MAX_STDIN_BUFFER].iter().all(|&b| b == b'A'));
         assert!(got[MAX_STDIN_BUFFER..].iter().all(|&b| b == b'B'));
+    }
+
+    #[test]
+    fn stdin_queue_reports_overflow_after_buffered_bytes() {
+        let q = StdinQueue::with_max_spill(4);
+        q.push(&vec![b'A'; MAX_STDIN_BUFFER]);
+        q.push(b"BBBB");
+        q.push(b"C");
+        q.mark_eof();
+
+        let mut got = Vec::new();
+        let err = StdinReader { queue: q }.read_to_end(&mut got).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(got.len(), MAX_STDIN_BUFFER + 4);
+    }
+
+    #[test]
+    fn signal_payloads_always_cancel_with_a_valid_signal() {
+        assert_eq!(decode_signal(&2u32.to_le_bytes()), 2);
+        for payload in [&0u32.to_le_bytes()[..], &u32::MAX.to_le_bytes(), &[1, 0]] {
+            assert_eq!(decode_signal(payload), 15);
+        }
+        assert_eq!(decode_signal(&i32::MAX.to_le_bytes()), 15);
+    }
+
+    #[test]
+    fn program_names_reject_control_characters_and_oversized_components() {
+        for name in ["", "a\tb", "a\u{7f}", "a/b", "cloak-bridge", "/"] {
+            assert!(validate_program_name(name).is_err(), "{name:?}");
+        }
+        assert!(validate_program_name(&"x".repeat(256)).is_err());
+        assert_eq!(
+            validate_program_name("/opt/bin/../tool").unwrap(),
+            ("tool".to_string(), "/opt/tool".to_string())
+        );
+    }
+
+    fn resolve(workspaces: &[WorkspaceMapping], path: &str) -> Option<ResolvedMountPath> {
+        let ctx = HostContext {
+            program: "test",
+            args: &[],
+            cwd: "/work",
+            guest_env: &BTreeMap::new(),
+            pid: 1,
+            ppid: 1,
+            uid: 0,
+            gid: 0,
+            stdin: &mut io::empty(),
+            stdout: &mut io::sink(),
+            stderr: &mut io::sink(),
+            workspaces,
+            vm: Weak::new(),
+            cancel: CancellationToken::new(),
+            stdin_closer: None,
+        };
+        ctx.resolve_mount_path(path)
+    }
+
+    fn mapping(guest: &str, host: &Path) -> WorkspaceMapping {
+        WorkspaceMapping {
+            guest_path: guest.into(),
+            host_path: host.into(),
+            copy_on_write: true,
+        }
+    }
+
+    #[test]
+    fn mount_paths_prefer_the_most_specific_mount() {
+        let outer = tempfile::tempdir().unwrap();
+        let inner = tempfile::tempdir().unwrap();
+        let ws = [
+            mapping("/work", outer.path()),
+            mapping("/work/sub/", inner.path()),
+        ];
+        let hit = resolve(&ws, "sub/new.txt").unwrap();
+        assert_eq!(hit.host_root, inner.path());
+        assert_eq!(hit.rel_path, "new.txt");
+        assert_eq!(resolve(&ws, "/work").unwrap().host_path, outer.path());
+        assert_eq!(resolve(&ws, "subway").unwrap().host_root, outer.path());
+        assert!(resolve(&ws, "/workspace").is_none());
+        assert!(resolve(&ws, "../etc").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_paths_reject_symlinks_leaving_the_mount() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "s").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("real")).unwrap();
+        symlink(outside.path(), root.path().join("escape")).unwrap();
+        symlink("missing", root.path().join("dangling")).unwrap();
+        symlink("real", root.path().join("inside")).unwrap();
+        let ws = [mapping("/work", root.path())];
+
+        for path in ["escape", "escape/secret", "escape/new/file", "dangling"] {
+            assert!(resolve(&ws, path).is_none(), "{path}");
+        }
+        for path in ["inside", "inside/new", "real/new/file"] {
+            assert!(resolve(&ws, path).is_some(), "{path}");
+        }
     }
 }
