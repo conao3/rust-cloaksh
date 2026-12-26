@@ -40,6 +40,9 @@ jobs:
     name: Live VM E2E Tests
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      # Thin LTO dominates the build time of this job and does not speed up the tests.
+      CARGO_PROFILE_RELEASE_LTO: "off"
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -56,4 +59,4 @@ jobs:
       - name: Install ripgrep
         run: sudo apt-get update && sudo apt-get install -y ripgrep
       - name: Run E2E tests
-        run: cargo test --locked --release --test e2e -- --nocapture --test-threads=1
+        run: cargo test --locked --release --test e2e -- --nocapture --test-threads=4

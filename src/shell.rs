@@ -146,11 +146,17 @@ pub struct CloakShell {
 impl CloakShell {
     /// Boot a new `CloakShell` micro-VM, install `cloak-bridge`, and wire any pre-registered programs.
     ///
-    /// Fails before starting the VM if two mounts share a guest path.
+    /// Fails before starting the VM if two mounts share a guest path, or if two programs with
+    /// the same name have different guest paths.
     pub fn boot(config: CloakConfig) -> Result<Self> {
         for (i, m) in config.vm.mounts.iter().enumerate() {
             let earlier = &config.vm.mounts[..i];
             reject_mounted_path(&m.guest_path, earlier.iter().map(|m| &m.guest_path))?;
+        }
+        let registry = ProgramRegistry::new();
+        for prog in &config.programs {
+            reject_name_conflict(&registry, prog)?;
+            registry.insert(prog.clone());
         }
         let workspaces: Vec<WorkspaceMapping> = config
             .vm
@@ -188,11 +194,6 @@ impl CloakShell {
             }
         }
 
-        let registry = ProgramRegistry::new();
-        for prog in &config.programs {
-            registry.insert(prog.clone());
-        }
-
         let workspaces_arc = Arc::new(RwLock::new(workspaces));
         let bridge = VsockBridgeServer::start(&vm, registry.clone(), Arc::clone(&workspaces_arc))?;
 
@@ -225,7 +226,8 @@ impl CloakShell {
     /// Register a host Rust closure as a guest command (defaulting to `/usr/bin/<name>`).
     ///
     /// Host secrets captured by `handler` remain strictly in host memory and never enter
-    /// the guest VM.
+    /// the guest VM. Registering the same guest path again replaces the handler. Fails if another
+    /// guest path already uses the name.
     pub fn register_program<F>(&mut self, name: impl Into<String>, handler: F) -> Result<()>
     where
         F: Fn(&mut HostContext<'_>) -> i32 + Send + Sync + 'static,
@@ -236,6 +238,7 @@ impl CloakShell {
 
     /// Register a pre-built [`RegisteredProgram`] (e.g. from [`crate::policy`]).
     pub fn register_compiled_program(&mut self, prog: RegisteredProgram) -> Result<()> {
+        reject_name_conflict(&self.registry, &prog)?;
         install_program_stubs(self.vm()?, std::slice::from_ref(&prog))?;
         self.registry.insert(prog);
         Ok(())
@@ -248,6 +251,9 @@ impl CloakShell {
         let tools = client.tools();
         let progs = client.build_programs()?;
         if !progs.is_empty() {
+            for prog in &progs {
+                reject_name_conflict(&self.registry, prog)?;
+            }
             install_program_stubs(self.vm()?, &progs)?;
             for p in progs {
                 self.registry.insert(p);
@@ -473,8 +479,19 @@ impl CloakShell {
             let vm = self.vm()?;
             let ws_mappings = self.workspaces.read().unwrap().clone();
             let pre_discard = crate::snapshot::capture_cow_workspaces(vm, &ws_mappings).ok();
+            // Mounts added after the snapshot had no staged changes at that point.
+            let mut mounts = snap.workspaces.clone();
+            for ws in ws_mappings.iter().filter(|ws| ws.copy_on_write) {
+                if !mounts.iter().any(|m| m.guest_path == ws.guest_path) {
+                    mounts.push(CapturedCowWorkspace {
+                        guest_path: ws.guest_path.clone(),
+                        entries: BTreeMap::new(),
+                        deleted: Vec::new(),
+                    });
+                }
+            }
             let (total_entries, total_deletions) =
-                Self::replace_overlays(vm, &snap.workspaces, pre_discard.as_deref())?;
+                Self::replace_overlays(vm, &mounts, pre_discard.as_deref())?;
             RestoreReport {
                 snapshot_id: snap.id,
                 label: snap.label.clone(),
@@ -489,6 +506,15 @@ impl CloakShell {
         Ok(report)
     }
 
+    fn replace_overlay(vm: &Vm, ws: &CapturedCowWorkspace) -> Result<(usize, usize)> {
+        vm.discard_workspace(&ws.guest_path)
+            .map_err(|e| CloakError::Vm(format!("discard_workspace({}): {e}", ws.guest_path)))?;
+        if ws.is_empty() {
+            return Ok((0, 0));
+        }
+        replay_cow_workspace(vm, ws)
+    }
+
     fn replace_overlays(
         vm: &Vm,
         mounts: &[CapturedCowWorkspace],
@@ -497,36 +523,29 @@ impl CloakShell {
         let (mut total_entries, mut total_deletions) = (0, 0);
         let mut applied = Vec::new();
         for ws in mounts {
-            let step: Result<(usize, usize)> = (|| {
-                vm.discard_workspace(&ws.guest_path).map_err(|e| {
-                    CloakError::Vm(format!("discard_workspace({}): {e}", ws.guest_path))
-                })?;
-                if !ws.is_empty() {
-                    replay_cow_workspace(vm, ws)
-                } else {
-                    Ok((0, 0))
-                }
-            })();
-            match step {
+            match Self::replace_overlay(vm, ws) {
                 Ok((e, d)) => {
                     applied.push(ws.guest_path.as_str());
                     total_entries += e;
                     total_deletions += d;
                 }
                 Err(err) => {
-                    if let Some(prev) = pre_discard {
-                        for prev_ws in prev {
-                            if applied.contains(&prev_ws.guest_path.as_str())
-                                || prev_ws.guest_path == ws.guest_path
-                            {
-                                let _ = vm.discard_workspace(&prev_ws.guest_path);
-                                if !prev_ws.is_empty() {
-                                    let _ = replay_cow_workspace(vm, prev_ws);
-                                }
-                            }
+                    let mut failed = Vec::new();
+                    for prev_ws in pre_discard.unwrap_or_default() {
+                        if (applied.contains(&prev_ws.guest_path.as_str())
+                            || prev_ws.guest_path == ws.guest_path)
+                            && let Err(e) = Self::replace_overlay(vm, prev_ws)
+                        {
+                            failed.push(format!("{}: {e}", prev_ws.guest_path));
                         }
                     }
-                    return Err(err);
+                    if failed.is_empty() {
+                        return Err(err);
+                    }
+                    return Err(CloakError::Vm(format!(
+                        "{err}; rollback also failed, staged changes were lost: {}",
+                        failed.join("; ")
+                    )));
                 }
             }
         }
@@ -737,6 +756,19 @@ fn reject_mounted_path<'a>(
     Ok(())
 }
 
+/// Guest stubs identify their handler by name only, so one name cannot serve two guest paths.
+fn reject_name_conflict(registry: &ProgramRegistry, prog: &RegisteredProgram) -> Result<()> {
+    match registry.get(&prog.name) {
+        Some(other) if other.guest_path != prog.guest_path => {
+            Err(CloakError::InvalidProgram(format!(
+                "program name {:?} of {:?} is already registered at {:?}",
+                prog.name, prog.guest_path, other.guest_path
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn validate_relative(path: &str) -> Result<()> {
     if path.starts_with('/') || path.contains('\0') || path.split('/').any(|part| part == "..") {
         return Err(CloakError::InvalidMount(format!(
@@ -850,6 +882,25 @@ mod tests {
         assert!(matches!(
             CloakShell::boot(cfg),
             Err(CloakError::InvalidMount(_))
+        ));
+    }
+
+    #[test]
+    fn one_program_name_cannot_serve_two_guest_paths() {
+        let prog = |path: &str| RegisteredProgram::new(path, |_| 0).unwrap();
+        let registry = ProgramRegistry::new();
+        registry.insert(prog("tool"));
+        assert!(reject_name_conflict(&registry, &prog("/usr/bin/tool")).is_ok());
+        assert!(reject_name_conflict(&registry, &prog("/opt/other")).is_ok());
+        assert!(reject_name_conflict(&registry, &prog("/opt/tool")).is_err());
+
+        let cfg = CloakConfig::default()
+            .with_offline(true)
+            .with_program(prog("tool"))
+            .with_program(prog("/opt/tool"));
+        assert!(matches!(
+            CloakShell::boot(cfg),
+            Err(CloakError::InvalidProgram(_))
         ));
     }
 }

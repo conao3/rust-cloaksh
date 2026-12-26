@@ -358,6 +358,7 @@ struct StdinQueue {
 struct StdinQueueInner {
     bytes: VecDeque<u8>,
     spill: Option<std::fs::File>,
+    /// Total bytes read from and written to the spill file, which is a ring of `max_spill` bytes.
     spill_read_pos: u64,
     spill_write_pos: u64,
     max_spill: u64,
@@ -383,7 +384,7 @@ const MAX_STDIN_SPILL_BYTES: u64 = 64 * 1024 * 1024;
 impl StdinQueueInner {
     fn append_spill(&mut self, chunk: &[u8]) -> io::Result<()> {
         let end = self.spill_write_pos.saturating_add(chunk.len() as u64);
-        if end > self.max_spill {
+        if end - self.spill_read_pos > self.max_spill {
             return Err(io::Error::from(io::ErrorKind::StorageFull));
         }
         if self.spill.is_none() {
@@ -391,8 +392,15 @@ impl StdinQueueInner {
             self.spill_read_pos = 0;
         }
         if let Some(file) = &mut self.spill {
-            file.seek(SeekFrom::Start(self.spill_write_pos))?;
-            file.write_all(chunk)?;
+            let offset = self.spill_write_pos % self.max_spill;
+            let until_wrap = (self.max_spill - offset).min(chunk.len() as u64) as usize;
+            let (tail, head) = chunk.split_at(until_wrap);
+            file.seek(SeekFrom::Start(offset))?;
+            file.write_all(tail)?;
+            if !head.is_empty() {
+                file.rewind()?;
+                file.write_all(head)?;
+            }
         }
         self.spill_write_pos = end;
         Ok(())
@@ -474,10 +482,11 @@ impl Read for StdinReader {
             }
             if g.spill_read_pos < g.spill_write_pos {
                 let read_pos = g.spill_read_pos;
-                let avail = (g.spill_write_pos - read_pos) as usize;
-                let want = out.len().min(avail);
+                let offset = read_pos % g.max_spill;
+                let avail = (g.spill_write_pos - read_pos).min(g.max_spill - offset);
+                let want = out.len().min(avail as usize);
                 if let Some(ref mut file) = g.spill {
-                    file.seek(SeekFrom::Start(read_pos))?;
+                    file.seek(SeekFrom::Start(offset))?;
                     let n = file.read(&mut out[..want])?;
                     g.spill_read_pos = read_pos.saturating_add(n as u64);
                     if g.spill_read_pos >= g.spill_write_pos {
@@ -806,6 +815,35 @@ mod tests {
         let err = StdinReader { queue: q }.read_to_end(&mut got).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::StorageFull);
         assert_eq!(got.len(), MAX_STDIN_BUFFER + 4);
+    }
+
+    #[test]
+    fn stdin_queue_limits_unread_bytes_and_reuses_the_spill_file() {
+        const MAX_SPILL: u64 = 1000;
+        let q = StdinQueue::with_max_spill(MAX_SPILL);
+        q.push(&vec![0; MAX_STDIN_BUFFER]);
+        let mut reader = StdinReader {
+            queue: Arc::clone(&q),
+        };
+        let mut skipped = vec![0; MAX_STDIN_BUFFER];
+        let input: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        let mut chunks = input.chunks(300);
+        q.push(chunks.next().unwrap());
+        q.push(chunks.next().unwrap());
+        reader.read_exact(&mut skipped).unwrap();
+
+        let mut got = Vec::new();
+        for chunk in chunks {
+            q.push(chunk);
+            let len = q.buf.lock().unwrap().spill.as_ref().unwrap().metadata();
+            assert!(len.unwrap().len() <= MAX_SPILL);
+            let mut out = [0; 300];
+            reader.read_exact(&mut out).unwrap();
+            got.extend(out);
+        }
+        q.mark_eof();
+        reader.read_to_end(&mut got).unwrap();
+        assert!(got == input);
     }
 
     #[test]

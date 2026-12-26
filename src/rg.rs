@@ -6,9 +6,9 @@
 
 use crate::bridge::{CancellationToken, HostContext, ResolvedMountPath, normalize_posix_path};
 use crate::policy::{exit_status_code, isolate_process_group, stream_child, wait_or_cancel};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const VALUE_LONG: &[&str] = &[
@@ -256,15 +256,37 @@ impl RgPlan {
         Ok(())
     }
 
-    /// Build the host command line. `path` is the only operand `rg` receives.
-    fn command_line(&self, with_filename: bool, excludes: &[String], path: &str) -> Vec<String> {
+    /// Build the host command line. `path` is the only operand `rg` receives. If `rg` runs in
+    /// the parent directory of the search root, `root_name` is the name of the root there.
+    fn command_line(
+        &self,
+        with_filename: bool,
+        excludes: &[String],
+        root_name: Option<&str>,
+        path: &str,
+    ) -> Vec<String> {
         let mut out = vec!["--no-config".to_string()];
         if with_filename {
             out.push("--with-filename".into());
         }
-        out.extend(self.options.iter().cloned());
+        let mut options = self.options.iter();
+        while let Some(option) = options.next() {
+            match option.split_once('=') {
+                Some((flag @ ("--glob" | "--iglob"), glob)) => {
+                    out.push(format!("{flag}={}", anchor_glob(glob, root_name)));
+                }
+                _ => out.push(option.clone()),
+            }
+            if option.len() == 2 && VALUE_SHORT.contains(&option[1..]) {
+                let value = options.next().map_or("", String::as_str);
+                out.push(match option.as_str() {
+                    "-g" => anchor_glob(value, root_name),
+                    _ => value.to_string(),
+                });
+            }
+        }
         for glob in excludes {
-            out.push(format!("--glob={glob}"));
+            out.push(format!("--glob={}", anchor_glob(glob, root_name)));
         }
         match self.mode {
             Mode::Info => return out,
@@ -314,7 +336,7 @@ pub(crate) fn run_cow_aware_rg(ctx: &mut HostContext<'_>) -> i32 {
     };
 
     if plan.mode == Mode::Info {
-        return match run_captured(&plan.command_line(false, &[], ""), None, &ctx.cancel) {
+        return match run_captured(&plan.command_line(false, &[], None, ""), None, &ctx.cancel) {
             Ok((code, out, err)) => {
                 let _ = ctx.stdout.write_all(&out);
                 let _ = ctx.stderr.write_all(&err);
@@ -402,17 +424,30 @@ fn search_target(
         if !target.host_path.exists() {
             return missing_target(ctx, raw, outcome);
         }
-        let path = join_rel(&host_root, &target.rel_path);
-        let args = plan.command_line(with_filename, &[], &path.to_string_lossy());
-        return run_scan(ctx, &args, &host_root, &guest_mount, outcome);
+        let scan = Scan::new(&host_root, &guest_mount);
+        return scan.run(ctx, plan, with_filename, &[], &target.rel_path, outcome);
     };
 
+    // Symlinks are listed as `path -> target`.
+    let mut links = BTreeMap::new();
     let staged: Vec<&str> = diff
         .created
         .iter()
         .chain(&diff.modified)
-        .map(String::as_str)
+        .map(|entry| match split_link(ctx, &target.guest_mount, entry) {
+            Some((path, link)) => {
+                links.insert(path, link);
+                path
+            }
+            None => entry,
+        })
         .collect();
+    let guest_path = resolve_links(&links, &guest_mount, &target.rel_path);
+    // Staged links may lead to another mount or to a host symlink, so check the result again.
+    let target = match ctx.resolve_mount_path(&guest_path) {
+        Some(resolved) if resolved.guest_mount == target.guest_mount => resolved,
+        _ => return missing_target(ctx, raw, outcome),
+    };
     let deleted: HashSet<&str> = diff.deleted.iter().map(String::as_str).collect();
     if deleted.contains(target.rel_path.as_str()) {
         return missing_target(ctx, raw, outcome);
@@ -450,19 +485,18 @@ fn search_target(
             .iter()
             .chain(&deleted)
             .filter(|p| p.starts_with(&prefix))
-            .flat_map(|p| {
-                let glob = escape_glob(p);
-                [format!("!/{glob}"), format!("!/{glob}/**")]
-            })
+            .flat_map(|p| [exclude_glob(p), format!("{}/**", exclude_glob(p))])
             .collect();
-        let args = plan.command_line(with_filename, &excludes, &host_path.to_string_lossy());
-        run_scan(ctx, &args, &host_root, &guest_mount, outcome)?;
+        let scan = Scan::new(&host_root, &guest_mount);
+        scan.run(ctx, plan, with_filename, &excludes, &rel, outcome)?;
     }
 
-    // Scan a mirror holding only the staged files below the target.
+    // Scan a mirror holding only the staged files below the target. It repeats the directories
+    // above the mount, because their ignore files apply too.
     let mirror = tempfile::tempdir()?;
-    let mirror_root = mirror.path().canonicalize()?;
-    let mut mirrored = false;
+    let mirror_base = mirror.path().canonicalize()?;
+    let mirror_root = mirror_dir(&mirror_base, &host_root);
+    let mut mirrored = Vec::new();
     for path in staged
         .iter()
         .filter(|p| **p == rel || p.starts_with(&prefix))
@@ -476,12 +510,43 @@ fn search_target(
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&dst, &bytes)?;
-        mirrored = true;
+        mirrored.push(*path);
     }
-    if mirrored {
-        let path = join_rel(&mirror_root, &rel);
-        let args = plan.command_line(with_filename, &[], &path.to_string_lossy());
-        run_scan(ctx, &args, &mirror_root, &guest_mount, outcome)?;
+    if !mirrored.is_empty() {
+        for dir in host_root.ancestors().skip(1) {
+            let read = |name: &str| std::fs::read(dir.join(name)).ok();
+            copy_ignore_files(
+                &mirror_dir(&mirror_base, dir),
+                dir.join(".git").exists(),
+                read,
+            )?;
+        }
+        let dirs: BTreeSet<&str> = mirrored
+            .iter()
+            .flat_map(|path| path.match_indices('/').map(|(end, _)| &path[..end]))
+            .chain([""])
+            .collect();
+        let mut excludes = Vec::new();
+        for dir in dirs {
+            let join = |name: &str| match dir {
+                "" => name.to_string(),
+                _ => format!("{dir}/{name}"),
+            };
+            let git = join(".git");
+            let has_git = staged.contains(&git.as_str())
+                || (join_rel(&host_root, &git).exists() && !deleted.contains(git.as_str()));
+            let read = |name: &str| ctx.read_workspace_file(&target.guest_mount, &join(name));
+            let added = copy_ignore_files(&join_rel(&mirror_root, dir), has_git, read)?;
+            excludes.extend(added.iter().map(|name| exclude_glob(&join(name))));
+        }
+        let scan = Scan {
+            dir: mirror_root.clone(),
+            shown_root: mirror_root.to_string_lossy().into_owned(),
+            host_root: &host_root,
+            guest_mount: &guest_mount,
+            view: None,
+        };
+        scan.run(ctx, plan, with_filename, &excludes, &rel, outcome)?;
     }
     if !found {
         return missing_target(ctx, raw, outcome);
@@ -495,29 +560,187 @@ fn missing_target(ctx: &mut HostContext<'_>, raw: &str, outcome: &mut Outcome) -
     Ok(())
 }
 
-/// Run `rg` with `root` as working directory, so that globs are anchored at the mount root,
-/// and show paths below `root` as guest paths.
-fn run_scan(
-    ctx: &mut HostContext<'_>,
-    args: &[String],
-    root: &Path,
+/// Split the diff label of a staged symlink into its path and target. A file or directory name
+/// may contain ` -> ` as well.
+fn split_link<'d>(
+    ctx: &HostContext<'_>,
     guest_mount: &str,
-    outcome: &mut Outcome,
-) -> io::Result<()> {
-    let (code, out, err) = run_captured(args, Some(root), &ctx.cancel)?;
-    let root = root.to_string_lossy();
-    let _ = ctx
-        .stdout
-        .write_all(&replace_bytes(&out, &root, guest_mount));
-    let _ = ctx
-        .stderr
-        .write_all(&replace_bytes(&err, &root, guest_mount));
-    match code {
-        0 => outcome.matched = true,
-        1 => {}
-        _ => outcome.failed = true,
+    entry: &'d str,
+) -> Option<(&'d str, &'d str)> {
+    if !entry.contains(" -> ") {
+        return None;
     }
-    Ok(())
+    let vm = ctx.vm.upgrade()?;
+    // Reading fails for directories and symlinks, and returns `None` for missing paths.
+    let read = |path: &str| vm.read_workspace_file(guest_mount, path);
+    let is_path = entry
+        .split('/')
+        .all(|part| !matches!(part, "" | "." | "..") && part.len() <= 255);
+    if is_path && !matches!(read(entry), Ok(None)) {
+        return None;
+    }
+    entry
+        .match_indices(" -> ")
+        .map(|(at, arrow)| (&entry[..at], &entry[at + arrow.len()..]))
+        .find(|(path, _)| read(path).is_err())
+}
+
+/// Follow staged symlinks in `rel` and return the resulting absolute guest path.
+fn resolve_links(links: &BTreeMap<&str, &str>, guest_mount: &str, rel: &str) -> String {
+    let mount = guest_mount.trim_end_matches('/');
+    let mut path = format!("{mount}/{rel}");
+    // Linux gives up after 40 links as well.
+    for _ in 0..40 {
+        let hit = links.iter().find_map(|(link, target)| {
+            let rest = path.strip_prefix(&format!("{mount}/{link}"))?;
+            if !rest.is_empty() && !rest.starts_with('/') {
+                return None;
+            }
+            let parent = link.rsplit_once('/').map_or("", |(parent, _)| parent);
+            Some(if target.starts_with('/') {
+                format!("{target}{rest}")
+            } else {
+                format!("{mount}/{parent}/{target}{rest}")
+            })
+        });
+        match hit {
+            Some(next) => path = normalize_posix_path(&next),
+            None => break,
+        }
+    }
+    path
+}
+
+/// Location of the host directory `dir` inside the mirror at `base`.
+fn mirror_dir(base: &Path, dir: &Path) -> PathBuf {
+    let names = dir
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)));
+    base.join(names.collect::<PathBuf>())
+}
+
+/// Add the ignore files of one directory to its mirror `dst`, where `rg` honours `.gitignore`
+/// only next to or below a `.git` entry. Return the names of the added entries.
+fn copy_ignore_files(
+    dst: &Path,
+    has_git: bool,
+    read: impl Fn(&str) -> Option<Vec<u8>>,
+) -> io::Result<Vec<&'static str>> {
+    let mut added = Vec::new();
+    if has_git && !dst.join(".git").exists() {
+        std::fs::create_dir(dst.join(".git"))?;
+        added.push(".git");
+    }
+    for name in [".gitignore", ".ignore", ".rgignore", ".git/info/exclude"] {
+        let file = dst.join(name);
+        if file.exists() {
+            continue;
+        }
+        if let Some(bytes) = read(name) {
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&file, bytes)?;
+            added.push(name);
+        }
+    }
+    Ok(added)
+}
+
+/// One directory tree searched by `rg`, whose paths are shown below `guest_mount`.
+struct Scan<'a> {
+    /// Working directory of `rg`.
+    dir: PathBuf,
+    /// How `rg` prints the search root.
+    shown_root: String,
+    host_root: &'a Path,
+    guest_mount: &'a str,
+    /// Directory with a symlink to the search root, named `shown_root`.
+    view: Option<tempfile::TempDir>,
+}
+
+impl<'a> Scan<'a> {
+    /// Search `host_root` through a symlink with a random name. File content cannot contain that
+    /// name, so replacing it in the output changes paths only.
+    fn new(host_root: &'a Path, guest_mount: &'a str) -> Self {
+        let mut scan = Self {
+            dir: host_root.to_path_buf(),
+            shown_root: host_root.to_string_lossy().into_owned(),
+            host_root,
+            guest_mount,
+            view: None,
+        };
+        // Without the symlink, for example on Windows, `rg` prints the host root itself.
+        if let Ok(view) = tempfile::Builder::new().rand_bytes(24).tempdir()
+            && let Some(name) = view.path().file_name().and_then(|name| name.to_str())
+            && link_dir(host_root, &view.path().join(name)).is_ok()
+        {
+            scan.shown_root = name.to_string();
+            scan.dir = view.path().to_path_buf();
+            scan.view = Some(view);
+        }
+        scan
+    }
+
+    fn run(
+        &self,
+        ctx: &mut HostContext<'_>,
+        plan: &RgPlan,
+        with_filename: bool,
+        excludes: &[String],
+        rel: &str,
+        outcome: &mut Outcome,
+    ) -> io::Result<()> {
+        let shown = &self.shown_root;
+        let root_name = self.view.as_ref().map(|_| shown.as_str());
+        let path = join_rel(Path::new(shown), rel);
+        let args = plan.command_line(with_filename, excludes, root_name, &path.to_string_lossy());
+        let (code, out, err) = run_captured(&args, Some(&self.dir), &ctx.cancel)?;
+        let _ = ctx
+            .stdout
+            .write_all(&replace_bytes(&out, shown, self.guest_mount));
+        let err = replace_bytes(&err, shown, self.guest_mount);
+        let host_root = self.host_root.to_string_lossy();
+        let _ = ctx
+            .stderr
+            .write_all(&replace_bytes(&err, &host_root, self.guest_mount));
+        match code {
+            0 => outcome.matched = true,
+            1 => {}
+            _ => outcome.failed = true,
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn link_dir(target: &Path, link: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(not(unix))]
+fn link_dir(_target: &Path, _link: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Keep `glob` relative to the search root if `rg` runs in the parent directory of the root.
+/// Only globs with a slash before their last character are anchored.
+fn anchor_glob(glob: &str, root_name: Option<&str>) -> String {
+    let (not, body) = match glob.strip_prefix('!') {
+        Some(body) => ("!", body),
+        None => ("", glob),
+    };
+    match root_name {
+        Some(name) if body.strip_suffix('/').unwrap_or(body).contains('/') => {
+            let body = body.strip_prefix('/').unwrap_or(body);
+            format!("{not}/{name}/{body}")
+        }
+        _ => glob.to_string(),
+    }
+}
+
+fn exclude_glob(rel: &str) -> String {
+    format!("!/{}", escape_glob(rel))
 }
 
 fn join_rel(root: &Path, rel: &str) -> PathBuf {
@@ -606,7 +829,7 @@ fn read_all(pipe: Option<impl Read>) -> Vec<u8> {
 
 fn run_piped(ctx: &mut HostContext<'_>, plan: &RgPlan, first: &[u8]) -> i32 {
     let mut cmd = Command::new("rg");
-    cmd.args(plan.command_line(false, &[], "-"));
+    cmd.args(plan.command_line(false, &[], None, "-"));
     match stream_child(ctx, cmd, first) {
         Ok(code) => code,
         Err(e) => match plan.literal_pattern() {
@@ -715,7 +938,7 @@ mod tests {
     fn command_line_has_a_single_trusted_operand() {
         let plan = parse(&["-e--pre=sh", "-n", "/work"]).unwrap();
         assert_eq!(
-            plan.command_line(true, &["!/a".into()], "/host"),
+            plan.command_line(true, &["!/a".into()], None, "/host"),
             [
                 "--no-config",
                 "--with-filename",
@@ -726,6 +949,42 @@ mod tests {
                 "/host"
             ]
         );
+    }
+
+    #[test]
+    fn anchored_globs_follow_the_search_root() {
+        let plan = parse(&["-A", "-g", "-g", "!src/*.rs", "--iglob=/a/", "x"]).unwrap();
+        let args = plan.command_line(false, &["!/b".into()], Some("root"), "root");
+        assert_eq!(
+            args[1..6],
+            ["-A", "-g", "-g", "!/root/src/*.rs", "--iglob=/root/a/"]
+        );
+        assert_eq!(args[6], "--glob=!/root/b");
+        for glob in ["*.rs", "!*.rs", "dir/", "/"] {
+            assert_eq!(anchor_glob(glob, Some("root")), glob);
+        }
+        assert_eq!(anchor_glob("/a", None), "/a");
+    }
+
+    #[test]
+    fn staged_symlinks_are_followed_to_guest_paths() {
+        let links = BTreeMap::from([
+            ("sub", "real"),
+            ("a/up", "../sub/x"),
+            ("abs", "/etc"),
+            ("loop", "loop"),
+        ]);
+        for (rel, expected) in [
+            ("sub", "/work/real"),
+            ("subway", "/work/subway"),
+            ("sub/f", "/work/real/f"),
+            ("a/up/f", "/work/real/x/f"),
+            ("abs/passwd", "/etc/passwd"),
+            ("loop", "/work/loop"),
+            ("", "/work/"),
+        ] {
+            assert_eq!(resolve_links(&links, "/work", rel), expected, "{rel}");
+        }
     }
 
     #[test]

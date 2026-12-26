@@ -1248,3 +1248,185 @@ fn e2e_manual_checkpoints_across_mounts() {
         Some(vec![b'b'])
     );
 }
+
+/// Run `script` in the guest, require success, and return its stdout.
+fn sh_ok(shell: &mut CloakShell, script: &str) -> String {
+    let out = shell.exec(script).unwrap();
+    assert_eq!(out.exit_code, Some(0), "{script}: {}", out.stderr);
+    out.stdout
+}
+
+#[test]
+fn e2e_undo_replays_paths_whose_type_changed() {
+    for mode in [SnapshotMode::WorkspaceFast, SnapshotMode::FullRam] {
+        let host = tempfile::tempdir().unwrap();
+        for dir in ["dir1", "dir2", "real"] {
+            std::fs::create_dir(host.path().join(dir)).unwrap();
+            std::fs::write(host.path().join(dir).join("f"), dir).unwrap();
+        }
+        std::fs::write(host.path().join("file"), "host").unwrap();
+        std::fs::write(host.path().join("-n l"), "host").unwrap();
+        let cfg = base_config()
+            .with_cow_mount(host.path(), "/work")
+            .with_snapshot_mode(mode);
+        let mut shell = CloakShell::boot(cfg).unwrap();
+        sh_ok(
+            &mut shell,
+            "cd /work && echo a > aaa && echo z > zzz && rm -r dir1 dir2 file ./-n* \
+             && echo now-file > dir1 && ln -s real dir2 && mkdir file && echo in > file/x \
+             && ln -s real './-n l'",
+        );
+        let staged = shell.workspace_diff("/work").unwrap();
+        sh_ok(&mut shell, "rm -rf /work/*");
+        shell.undo().unwrap();
+
+        let restored = shell.workspace_diff("/work").unwrap();
+        assert_eq!(restored.created, staged.created, "{mode:?}");
+        assert_eq!(restored.modified, staged.modified, "{mode:?}");
+        assert_eq!(restored.deleted, staged.deleted, "{mode:?}");
+        let text = sh_ok(
+            &mut shell,
+            "cd /work && cat aaa zzz dir1 dir2/f file/x './-n l/f' && readlink dir2",
+        );
+        assert_eq!(text, "a\nz\nnow-file\nrealin\nrealreal\n", "{mode:?}");
+    }
+}
+
+#[test]
+fn e2e_undo_discards_changes_in_mounts_added_later() {
+    for mode in [SnapshotMode::WorkspaceFast, SnapshotMode::FullRam] {
+        let (work, extra) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let cfg = base_config()
+            .with_cow_mount(work.path(), "/work")
+            .with_snapshot_mode(mode);
+        let mut shell = CloakShell::boot(cfg).unwrap();
+        sh_ok(&mut shell, "echo 1 > /work/new");
+        shell.mount_cow(extra.path(), "/extra").unwrap();
+        sh_ok(&mut shell, "echo 2 > /extra/new");
+        shell.undo_steps(2).unwrap();
+        let listing = sh_ok(&mut shell, "ls -A /work /extra");
+        assert!(!listing.contains("new"), "{mode:?}: {listing}");
+    }
+}
+
+#[test]
+fn e2e_rg_follows_the_overlay_and_ignore_rules() {
+    let outer = tempfile::tempdir().unwrap();
+    let host = outer.path().join("repo/mounted");
+    let write = |rel: &str, text: &str| {
+        let path = host.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("real/keep.txt", "NEEDLE keep\n");
+    write("sub/keep.txt", "NEEDLE stale\n");
+    write("file", "NEEDLE stale\n");
+    write("other", "NEEDLE other\n");
+    write("a/plain", "NEEDLE plain\n");
+    write("deep/a.rs", "NEEDLE rust\n");
+    write(".gitignore", "/target/\n");
+    write("deep/.ignore", "*.log\n");
+    std::fs::create_dir_all(outer.path().join("repo/.git/info")).unwrap();
+    std::fs::write(outer.path().join("repo/.gitignore"), "*.parent\n").unwrap();
+    std::fs::write(outer.path().join("repo/.git/info/exclude"), "*.excluded\n").unwrap();
+    // Neither the host path nor a similar path in file content may be rewritten.
+    let root = host.canonicalize().unwrap();
+    let quoted = format!("QUOTE {0}/x {0}-sibling/x\n", root.display());
+    write("quoted", &quoted);
+
+    let cfg = base_config()
+        .with_cow_mount(&host, "/work")
+        .with_snapshot_mode(SnapshotMode::Manual)
+        .with_program(native_rg_program().unwrap());
+    let mut shell = CloakShell::boot(cfg).unwrap();
+
+    // Without staged changes.
+    assert_eq!(
+        sh_ok(&mut shell, "rg QUOTE /work"),
+        format!("/work/quoted:{quoted}")
+    );
+    assert_eq!(
+        sh_ok(&mut shell, "rg -l -g '/deep/*.rs' NEEDLE /work"),
+        "/work/deep/a.rs\n"
+    );
+
+    sh_ok(
+        &mut shell,
+        "cd /work && rm -r sub file && ln -s real sub && ln -s other file \
+         && ln -s ../real a/up && ln -s escape via \
+         && echo NEEDLE arrow > 'a -> b' && mkdir target \
+         && for f in target/o deep/x.log top.log y.parent z.excluded; do echo NEEDLE > $f; done",
+    );
+    let files = |shell: &mut CloakShell, script: &str| {
+        let mut lines: Vec<_> = sh_ok(shell, script).lines().map(str::to_owned).collect();
+        lines.sort();
+        lines
+    };
+    let visible = [
+        "/work/a -> b",
+        "/work/a/plain",
+        "/work/deep/a.rs",
+        "/work/other",
+        "/work/real/keep.txt",
+        "/work/top.log",
+    ];
+    assert_eq!(files(&mut shell, "rg -l NEEDLE /work"), visible);
+    assert_eq!(files(&mut shell, "rg --hidden -l NEEDLE /work"), visible);
+    assert_eq!(
+        files(&mut shell, "rg --files --hidden /work | grep '/\\.'"),
+        ["/work/.gitignore", "/work/deep/.ignore"]
+    );
+    assert_eq!(files(&mut shell, "rg -u -l NEEDLE /work").len(), 10);
+    assert_eq!(
+        sh_ok(&mut shell, "rg QUOTE /work"),
+        format!("/work/quoted:{quoted}")
+    );
+
+    // Explicit paths follow staged symlinks inside the mount.
+    assert_eq!(sh_ok(&mut shell, "rg NEEDLE /work/file"), "NEEDLE other\n");
+    for path in ["sub", "a/up", "sub/keep.txt"] {
+        let out = sh_ok(&mut shell, &format!("rg -H NEEDLE /work/{path}"));
+        assert_eq!(out, "/work/real/keep.txt:NEEDLE keep\n", "{path}");
+    }
+    // They cannot be used to leave the mount through a host symlink.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outer.path(), host.join("escape")).unwrap();
+        std::fs::write(outer.path().join("secret"), "SECRET\n").unwrap();
+        for path in ["escape", "escape/secret", "via", "via/secret"] {
+            let out = shell.exec(&format!("rg SECRET /work/{path}")).unwrap();
+            assert_eq!(
+                (out.exit_code, out.stdout.as_str()),
+                (Some(2), ""),
+                "{path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn e2e_failed_output_writes_and_name_conflicts_are_reported() {
+    let cfg = base_config()
+        .with_snapshot_mode(SnapshotMode::Manual)
+        .with_program(sample_gh_program(HOST_SECRET).unwrap());
+    let mut shell = CloakShell::boot(cfg).unwrap();
+    let full = shell.exec("gh pr list > /dev/full").unwrap();
+    assert_eq!(full.exit_code, Some(1));
+    assert_eq!(
+        full.stderr.trim(),
+        "gh: write error: No space left on device"
+    );
+    let closed = shell.exec("gh pr list | true").unwrap();
+    assert_eq!(closed.stderr, "");
+
+    let say = |text: &'static str| {
+        move |ctx: &mut cloaksh::HostContext<'_>| writeln!(ctx.stdout, "{text}").map_or(1, |()| 0)
+    };
+    shell.register_program("tool", say("first")).unwrap();
+    assert!(shell.register_program("/opt/tool", say("other")).is_err());
+    assert_eq!(sh_ok(&mut shell, "tool; ls /opt/tool || true"), "first\n");
+    shell
+        .register_program("/usr/bin/tool", say("second"))
+        .unwrap();
+    assert_eq!(sh_ok(&mut shell, "tool"), "second\n");
+}

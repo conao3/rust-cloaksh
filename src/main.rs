@@ -221,12 +221,29 @@ fn parse_repl_input(line: &str) -> Result<ReplInput<'_>, &'static str> {
     }
 }
 
+/// Read one line without its line ending. The inner error reports a line that is not UTF-8.
+fn read_repl_line(
+    input: &mut impl BufRead,
+) -> io::Result<Option<Result<String, std::string::FromUtf8Error>>> {
+    let mut line = Vec::new();
+    if input.read_until(b'\n', &mut line)? == 0 {
+        return Ok(None);
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+    }
+    Ok(Some(String::from_utf8(line)))
+}
+
 fn run_repl(cfg: CloakConfig) -> cloaksh::Result<()> {
     let mut shell = CloakShell::boot(cfg)?;
     let stdin = io::stdin();
     let stdout = io::stdout();
     let interactive = stdin.is_terminal() && stdout.is_terminal();
-    let mut lines = stdin.lock().lines();
+    let mut stdin = stdin.lock();
     let mut stdout = stdout.lock();
     if interactive {
         eprintln!("cloaksh ready. Type :help for built-in commands.");
@@ -236,8 +253,13 @@ fn run_repl(cfg: CloakConfig) -> cloaksh::Result<()> {
             write!(stdout, "cloaksh> ")?;
             stdout.flush()?;
         }
-        let Some(line) = lines.next().transpose()? else {
-            break;
+        let line = match read_repl_line(&mut stdin)? {
+            Some(Ok(line)) => line,
+            Some(Err(err)) => {
+                eprintln!("[repl error] {err}");
+                continue;
+            }
+            None => break,
         };
         let input = match parse_repl_input(&line) {
             Ok(input) => input,
@@ -370,6 +392,17 @@ mod tests {
         for line in [":undo2", ":commitment", ":discarded", " :; printf 'a b'  "] {
             assert_eq!(parse_repl_input(line), Ok(ReplInput::Exec(line)));
         }
+    }
+
+    #[test]
+    fn repl_lines_that_are_not_utf8_do_not_end_the_input() {
+        let mut input = &b"one\r\n\xff\n\ntwo"[..];
+        let mut next = || read_repl_line(&mut input).unwrap();
+        assert_eq!(next(), Some(Ok("one".into())));
+        assert!(matches!(next(), Some(Err(_))));
+        assert_eq!(next(), Some(Ok(String::new())));
+        assert_eq!(next(), Some(Ok("two".into())));
+        assert_eq!(next(), None);
     }
 
     #[test]

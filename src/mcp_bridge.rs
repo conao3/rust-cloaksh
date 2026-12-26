@@ -19,9 +19,9 @@ use crate::policy::{isolate_process_group, kill_child_process_group};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -104,9 +104,16 @@ impl McpBridgeConfig {
 /// Requests awaiting a reply, or `None` once the server has closed its stdout.
 type PendingMap = Option<HashMap<u64, SyncSender<Result<Value>>>>;
 
+/// One line for the server. `id` is set for requests, which are skipped once nobody waits.
+struct Outgoing {
+    id: Option<u64>,
+    message: Value,
+}
+
 struct McpTransport {
     child: Mutex<Child>,
-    stdin: Arc<Mutex<ChildStdin>>,
+    /// Queue of the writer thread, so that a server that stops reading blocks nobody else.
+    outgoing: Sender<Outgoing>,
     pending: Arc<Mutex<PendingMap>>,
     next_id: AtomicU64,
     _reader_thread: std::thread::JoinHandle<()>,
@@ -129,7 +136,7 @@ impl McpTransport {
                 cfg.command
             ))
         })?;
-        let stdin = child
+        let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| CloakError::Protocol("MCP server missing stdin pipe".into()))?;
@@ -138,10 +145,35 @@ impl McpTransport {
             .take()
             .ok_or_else(|| CloakError::Protocol("MCP server missing stdout pipe".into()))?;
 
-        let stdin_arc = Arc::new(Mutex::new(stdin));
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(Some(HashMap::new())));
 
-        let reader_stdin = Arc::clone(&stdin_arc);
+        let (outgoing, queue) = mpsc::channel::<Outgoing>();
+        let writer_pending = Arc::clone(&pending);
+        std::thread::Builder::new()
+            .name("cloaksh-mcp-writer".into())
+            .spawn(move || {
+                for Outgoing { id, message } in queue {
+                    let waiting = |id| {
+                        let pending = writer_pending.lock().unwrap();
+                        pending.as_ref().is_some_and(|map| map.contains_key(&id))
+                    };
+                    if id.is_some_and(|id| !waiting(id)) {
+                        continue;
+                    }
+                    let res = stdin
+                        .write_all(format!("{message}\n").as_bytes())
+                        .and_then(|()| stdin.flush());
+                    if let (Err(e), Some(id)) = (res, id)
+                        && let Some(map) = writer_pending.lock().unwrap().as_mut()
+                        && let Some(tx) = map.remove(&id)
+                    {
+                        let _ = tx.send(Err(CloakError::Io(e)));
+                    }
+                }
+            })
+            .map_err(|e| CloakError::Vm(format!("failed to spawn MCP writer thread: {e}")))?;
+
+        let reader_outgoing = outgoing.clone();
         let reader_pending = Arc::clone(&pending);
         let reader_thread = std::thread::Builder::new()
             .name("cloaksh-mcp-reader".into())
@@ -177,10 +209,10 @@ impl McpTransport {
                                     "message": "method not supported by cloaksh-mcp-bridge",
                                 }
                             });
-                            if let Ok(mut w) = reader_stdin.lock() {
-                                let _ = writeln!(w, "{err_reply}");
-                                let _ = w.flush();
-                            }
+                            let _ = reader_outgoing.send(Outgoing {
+                                id: None,
+                                message: err_reply,
+                            });
                         }
                         continue;
                     }
@@ -206,7 +238,7 @@ impl McpTransport {
 
         Ok(Self {
             child: Mutex::new(child),
-            stdin: stdin_arc,
+            outgoing,
             pending,
             next_id: AtomicU64::new(1),
             _reader_thread: reader_thread,
@@ -220,6 +252,7 @@ impl McpTransport {
         cancel: Option<&CancellationToken>,
         timeout: Duration,
     ) -> Result<Value> {
+        let start = Instant::now();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::sync_channel(1);
         match self.pending.lock().unwrap().as_mut() {
@@ -233,17 +266,12 @@ impl McpTransport {
             "method": method,
             "params": params,
         });
-        let write_res = (|| -> std::io::Result<()> {
-            let mut w = self.stdin.lock().unwrap();
-            writeln!(w, "{payload}")?;
-            w.flush()
-        })();
-        if let Err(e) = write_res {
-            self.forget(id);
-            return Err(CloakError::Io(e));
-        }
+        // The writer thread ends only when every sender is gone, so this cannot fail.
+        let _ = self.outgoing.send(Outgoing {
+            id: Some(id),
+            message: payload,
+        });
 
-        let start = Instant::now();
         loop {
             match rx.recv_timeout(CANCEL_POLL_INTERVAL) {
                 Ok(res) => return res,
@@ -253,7 +281,7 @@ impl McpTransport {
                 Err(RecvTimeoutError::Timeout) => {
                     if cancel.is_some_and(CancellationToken::is_cancelled) {
                         self.forget(id);
-                        let _ = self.notify(
+                        self.notify(
                             "notifications/cancelled",
                             json!({ "requestId": id, "reason": "cancelled" }),
                         );
@@ -261,7 +289,7 @@ impl McpTransport {
                     }
                     if start.elapsed() >= timeout {
                         self.forget(id);
-                        let _ = self.notify(
+                        self.notify(
                             "notifications/cancelled",
                             json!({ "requestId": id, "reason": "timeout" }),
                         );
@@ -281,16 +309,13 @@ impl McpTransport {
         }
     }
 
-    fn notify(&self, method: &str, params: Value) -> Result<()> {
-        let payload = json!({
+    fn notify(&self, method: &str, params: Value) {
+        let message = json!({
             "jsonrpc": "2.0",
             "method": method,
             "params": params,
         });
-        let mut w = self.stdin.lock().unwrap();
-        writeln!(w, "{payload}")?;
-        w.flush()?;
-        Ok(())
+        let _ = self.outgoing.send(Outgoing { id: None, message });
     }
 }
 
@@ -348,7 +373,7 @@ impl McpBridgeClient {
             None,
             DEFAULT_MCP_INIT_TIMEOUT,
         )?;
-        let _ = transport.notify("notifications/initialized", json!({}));
+        transport.notify("notifications/initialized", json!({}));
 
         let mut raw_tools = Vec::new();
         let mut cursor: Option<String> = None;
@@ -795,6 +820,39 @@ echo '{}'; {tail}"#,
                 .request("ping", json!({}), None, DEFAULT_MCP_CALL_TIMEOUT);
             assert!(res.is_err());
         }
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn requests_to_a_server_that_stops_reading_can_time_out_and_be_cancelled() {
+        let client = connect_fake(json!([]), "exec sleep 20").unwrap();
+        let request = |cancel: Option<&CancellationToken>, timeout| {
+            let params = json!({ "text": "x".repeat(1 << 20) });
+            client.transport.request("ping", params, cancel, timeout)
+        };
+        let start = Instant::now();
+        let err = request(None, Duration::from_millis(200)).unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+
+        let cancel = CancellationToken::new();
+        cancel.trigger(15);
+        let err = request(Some(&cancel), DEFAULT_MCP_CALL_TIMEOUT).unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_writes_are_reported_without_waiting_for_the_timeout() {
+        let client = connect_fake(json!([]), "exec sleep 20 <&-").unwrap();
+        let start = Instant::now();
+        // Larger than the pipe, so the write cannot finish before the server closes it.
+        let params = json!({ "text": "x".repeat(1 << 20) });
+        let res = client
+            .transport
+            .request("ping", params, None, DEFAULT_MCP_CALL_TIMEOUT);
+        assert!(matches!(res, Err(CloakError::Io(_))), "{res:?}");
         assert!(start.elapsed() < Duration::from_secs(10));
     }
 }

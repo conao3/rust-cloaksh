@@ -289,18 +289,15 @@ static int connect_host_vsock(uint32_t port) {
     return fd;
 }
 
-static int drain_frame_to_fd(int sock, int out_fd, uint32_t len, uint8_t *chunk_buf, int *broken_pipe) {
+/* After the first failed write, *write_err holds its errno and later output is dropped. */
+static int drain_frame_to_fd(int sock, int out_fd, uint32_t len, uint8_t *chunk_buf, int *write_err) {
     uint32_t rem = len;
     while (rem > 0) {
         uint32_t want = rem < CLOAK_IO_CHUNK ? rem : CLOAK_IO_CHUNK;
         int rc = read_exact(sock, chunk_buf, want);
         if (rc != 0) return -1;
-        if (!*broken_pipe) {
-            if (write_all(out_fd, chunk_buf, want) < 0) {
-                if (errno == EPIPE) {
-                    *broken_pipe = 1;
-                }
-            }
+        if (!*write_err && write_all(out_fd, chunk_buf, want) < 0) {
+            *write_err = errno;
         }
         rem -= want;
     }
@@ -393,8 +390,8 @@ int main(int argc, char **argv) {
     }
 
     int stdin_eof = 0;
-    int stdout_broken = 0;
-    int stderr_broken = 0;
+    int stdout_err = 0;
+    int stderr_err = 0;
     int signals_sent = 0;
 
     for (;;) {
@@ -475,17 +472,20 @@ int main(int argc, char **argv) {
             uint32_t len = get_u32_le(hdr + 1);
 
             if (kind == MSG_STDOUT_DATA) {
-                int was_broken = stdout_broken;
-                if (drain_frame_to_fd(sock, STDOUT_FILENO, len, io_buf, &stdout_broken) < 0) {
+                int had_err = stdout_err;
+                if (drain_frame_to_fd(sock, STDOUT_FILENO, len, io_buf, &stdout_err) < 0) {
                     free(io_buf);
                     close(sock);
                     return CLOAK_EXIT_BRIDGE_ERR;
                 }
-                if (!was_broken && stdout_broken) {
+                if (!had_err && stdout_err) {
+                    if (stdout_err != EPIPE) {
+                        fprintf(stderr, "%s: write error: %s\n", prog_buf, strerror(stdout_err));
+                    }
                     (void)send_frame(sock, MSG_PIPE_CLOSED, NULL, 0);
                 }
             } else if (kind == MSG_STDERR_DATA) {
-                if (drain_frame_to_fd(sock, STDERR_FILENO, len, io_buf, &stderr_broken) < 0) {
+                if (drain_frame_to_fd(sock, STDERR_FILENO, len, io_buf, &stderr_err) < 0) {
                     free(io_buf);
                     close(sock);
                     return CLOAK_EXIT_BRIDGE_ERR;
@@ -507,7 +507,13 @@ int main(int argc, char **argv) {
                 }
                 free(io_buf);
                 close(sock);
-                return (int)((uint32_t)code & 0xffu);
+                int status = (int)((uint32_t)code & 0xffu);
+                /* Lost output must not look like success. EPIPE keeps the host exit code. */
+                if (status == 0 && ((stdout_err && stdout_err != EPIPE)
+                                    || (stderr_err && stderr_err != EPIPE))) {
+                    return 1;
+                }
+                return status;
             } else {
                 /* Unknown frame: skip payload safely */
                 uint32_t rem = len;

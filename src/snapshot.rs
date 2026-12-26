@@ -405,6 +405,36 @@ pub fn replay_cow_workspace(vm: &Vm, ws: &CapturedCowWorkspace) -> Result<(usize
     }
 
     if !ws.entries.is_empty() {
+        // `tar` cannot replace a directory by another type or the reverse, so first remove host
+        // entries of another type. Parents sort before their children.
+        let script = r#"
+cd "$1" || exit 1
+shift
+for e in "$@"; do
+  p="./${e#?}"
+  if [ -L "$p" ]; then t=l
+  elif [ -d "$p" ]; then t=d
+  elif [ -e "$p" ]; then t=f
+  else continue
+  fi
+  [ "$t" = "${e%"${e#?}"}" ] || rm -rf "$p" || exit 1
+done"#;
+        let typed: Vec<String> = ws
+            .entries
+            .iter()
+            .map(|(rel, entry)| {
+                let kind = match entry {
+                    CowEntrySnapshot::File { .. } => 'f',
+                    CowEntrySnapshot::Dir { .. } => 'd',
+                    CowEntrySnapshot::Symlink { .. } => 'l',
+                };
+                format!("{kind}{rel}")
+            })
+            .collect();
+        for batch in path_batches(&typed) {
+            exec_on_paths(vm, script, &ws.guest_path, batch, "replay type changes")?;
+        }
+
         let tar_bytes = build_ustar_archive(&ws.entries);
         let mut opts = ExecOptions::new("tar", ["-xpf", "-", "-C", &ws.guest_path]);
         opts.user = Some("root".to_string());
