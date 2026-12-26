@@ -8,6 +8,8 @@
 //! - `cloak_restore`: restore a named checkpoint
 //! - `cloak_history`: inspect snapshot history
 //! - `cloak_diff` / `cloak_commit` / `cloak_discard`: manage `:cow` workspace edits
+//! - `cloak_checkpoint` / `cloak_branch` / `cloak_checkout` / `cloak_compare` / `cloak_nodes`:
+//!   branch `:cow` workspaces and compare the results
 //! - `cloak_programs`: list host-bridged commands available in `/usr/bin`
 
 use crate::error::Result;
@@ -190,6 +192,26 @@ impl CloakMcpServer {
                 shell.discard_workspace(path).map_err(|e| e.to_string())?;
                 Ok(json!({ "discarded": path }))
             }
+            ToolCall::Checkpoint(name) => {
+                let id = shell.checkpoint(name).map_err(|e| e.to_string())?;
+                Ok(json!({ "id": id }))
+            }
+            ToolCall::Branch(name, from) => {
+                let id = shell.branch(name, from).map_err(|e| e.to_string())?;
+                Ok(json!({ "id": id }))
+            }
+            ToolCall::Checkout(reference) => {
+                let id = shell.checkout(reference).map_err(|e| e.to_string())?;
+                Ok(json!({ "id": id, "branch": shell.current_branch() }))
+            }
+            ToolCall::Compare(from, to) => {
+                let diff = shell.diff(from, to).map_err(|e| e.to_string())?;
+                serde_json::to_value(&diff).map_err(|e| e.to_string())
+            }
+            ToolCall::Nodes => Ok(json!({
+                "branch": shell.current_branch(),
+                "nodes": shell.snapshots(),
+            })),
             ToolCall::Programs => {
                 let progs: Vec<Value> = shell
                     .registered_programs()
@@ -218,26 +240,39 @@ enum ToolCall<'a> {
     Diff(Option<&'a str>),
     Commit(&'a str),
     Discard(&'a str),
+    Checkpoint(&'a str),
+    Branch(&'a str, Option<&'a str>),
+    Checkout(&'a str),
+    Compare(&'a str, &'a str),
+    Nodes,
     Programs,
 }
 
 impl<'a> ToolCall<'a> {
     fn parse(name: &str, args: &'a Value) -> std::result::Result<Self, String> {
-        let field = match name {
-            "cloak_exec" => Some("command"),
-            "cloak_undo" => Some("steps"),
-            "cloak_snapshot" | "cloak_restore" => Some("label"),
-            "cloak_diff" | "cloak_commit" | "cloak_discard" => Some("guest_path"),
-            "cloak_history" | "cloak_programs" => None,
+        let fields: &[&str] = match name {
+            "cloak_exec" => &["command"],
+            "cloak_undo" => &["steps"],
+            "cloak_snapshot" | "cloak_restore" => &["label"],
+            "cloak_diff" | "cloak_commit" | "cloak_discard" => &["guest_path"],
+            "cloak_checkpoint" => &["name"],
+            "cloak_branch" => &["name", "from"],
+            "cloak_checkout" => &["ref"],
+            "cloak_compare" => &["from", "to"],
+            "cloak_history" | "cloak_nodes" | "cloak_programs" => &[],
             _ => return Err("unknown tool; see tools/list".into()),
         };
         let args = args
             .as_object()
             .ok_or_else(|| "tool arguments must be an object".to_string())?;
-        if args.keys().any(|key| Some(key.as_str()) != field) {
-            return Err(match field {
-                Some(field) => format!("unexpected argument; only '{field}' is accepted"),
-                None => "this tool does not accept arguments".to_string(),
+        if args.keys().any(|key| !fields.contains(&key.as_str())) {
+            return Err(if fields.is_empty() {
+                "this tool does not accept arguments".to_string()
+            } else {
+                format!(
+                    "unexpected argument; only '{}' is accepted",
+                    fields.join("', '")
+                )
             });
         }
         let string_opt = |key| {
@@ -271,6 +306,11 @@ impl<'a> ToolCall<'a> {
             "cloak_diff" => Self::Diff(string_opt("guest_path")?),
             "cloak_commit" => Self::Commit(string_opt("guest_path")?.unwrap_or("/work")),
             "cloak_discard" => Self::Discard(string_opt("guest_path")?.unwrap_or("/work")),
+            "cloak_checkpoint" => Self::Checkpoint(string_req("name")?),
+            "cloak_branch" => Self::Branch(string_req("name")?, string_opt("from")?),
+            "cloak_checkout" => Self::Checkout(string_req("ref")?),
+            "cloak_compare" => Self::Compare(string_req("from")?, string_req("to")?),
+            "cloak_nodes" => Self::Nodes,
             "cloak_programs" => Self::Programs,
             _ => unreachable!("tool name was checked above"),
         })
@@ -357,6 +397,55 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "cloak_checkpoint",
+            "description": "Name the current staged :cow state without capturing guest RAM or using an undo step. Returns its node ID.",
+            "inputSchema": {
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                    "name": { "type": "string", "description": "Single word; reusing a checkpoint name moves it" }
+                },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "cloak_branch",
+            "description": "Create a branch without switching to it. Use cloak_checkout to switch; the current branch follows new captures.",
+            "inputSchema": {
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                    "name": { "type": "string", "description": "Single unused word" },
+                    "from": { "type": "string", "description": "Branch, checkpoint, full node ID or HEAD (default: the current staged state)" }
+                },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "cloak_checkout",
+            "description": "Replace staged :cow changes with those of a branch, checkpoint, full node ID or HEAD, and reset undo history. Leaving a branch saves its staged state; otherwise uncaptured changes are lost.",
+            "inputSchema": {
+                "type": "object", "additionalProperties": false,
+                "properties": { "ref": { "type": "string" } },
+                "required": ["ref"]
+            }
+        },
+        {
+            "name": "cloak_compare",
+            "description": "List added, modified and deleted paths between two captured branches, checkpoints or nodes. Call cloak_checkpoint first to include the effects of the last command.",
+            "inputSchema": {
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                    "from": { "type": "string" },
+                    "to": { "type": "string" }
+                },
+                "required": ["from", "to"]
+            }
+        },
+        {
+            "name": "cloak_nodes",
+            "description": "List captured workspace nodes with parents, checkpoints and branches, and the current branch.",
+            "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+        },
+        {
             "name": "cloak_programs",
             "description": "List host-bridged commands available inside the guest.",
             "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
@@ -388,6 +477,20 @@ mod tests {
         assert_eq!(
             ToolCall::parse("cloak_commit", &args),
             Ok(ToolCall::Commit("/other work"))
+        );
+    }
+
+    #[test]
+    fn snapshot_graph_tools_parse_their_references() {
+        let args = json!({"name": "try", "from": "base"});
+        assert_eq!(
+            ToolCall::parse("cloak_branch", &args),
+            Ok(ToolCall::Branch("try", Some("base")))
+        );
+        let args = json!({"from": "a", "to": "HEAD"});
+        assert_eq!(
+            ToolCall::parse("cloak_compare", &args),
+            Ok(ToolCall::Compare("a", "HEAD"))
         );
     }
 
@@ -440,6 +543,17 @@ mod tests {
                 json!({}),
                 "missing required argument 'command'",
             ),
+            (
+                "cloak_compare",
+                json!({"from": "a"}),
+                "missing required argument 'to'",
+            ),
+            (
+                "cloak_branch",
+                json!({"name": "a", "ref": "b"}),
+                "unexpected argument; only 'name', 'from' is accepted",
+            ),
+            ("cloak_nodes", json!({"a": 1}), "this tool does not accept"),
             ("unknown", json!({}), "unknown tool"),
         ];
         let mut server = CloakMcpServer::new(CloakConfig::default().with_offline(true));

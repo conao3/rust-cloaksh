@@ -344,20 +344,47 @@ impl CloakShell {
 
     /// Name the current staged state without capturing RAM or consuming an undo step.
     pub fn checkpoint(&mut self, name: &str) -> Result<String> {
-        Dag::validate_name(name)?;
+        self.dag.validate_name(name)?;
         let overlay = capture_overlay(self.vm()?, &self.workspaces.read().unwrap())?;
         Ok(self.dag.record(overlay, None, Some(name)))
     }
 
-    /// Restore a workspace node by name, full ID or HEAD. Start a fresh command history.
+    /// Create a branch at `from`, or at the current staged state if `None`, without switching.
+    ///
+    /// After `checkout(name)` the branch follows every capture, undo and restore until another
+    /// reference is checked out. Fails if a branch or checkpoint already uses the name.
+    pub fn branch(&mut self, name: &str, from: Option<&str>) -> Result<String> {
+        self.dag.validate_branch(name)?;
+        if from.is_none() {
+            let overlay = capture_overlay(self.vm()?, &self.workspaces.read().unwrap())?;
+            self.dag.record(overlay, None, None);
+        }
+        self.dag.branch(name, from.unwrap_or("HEAD"))
+    }
+
+    /// The branch that follows new captures, or `None` when no branch is checked out.
+    pub fn current_branch(&self) -> Option<&str> {
+        self.dag.current_branch()
+    }
+
+    /// Restore a workspace node by branch, checkpoint, full ID or HEAD. Start a fresh command
+    /// history.
+    ///
+    /// Leaving a branch first records its staged state on that branch. Without a current branch,
+    /// or with `HEAD`, staged changes that were never captured are lost.
     pub fn checkout(&mut self, reference: &str) -> Result<String> {
         let vm = self
             .vm
             .as_deref()
             .ok_or_else(|| CloakError::Vm("VM is shut down".into()))?;
         let mappings = self.workspaces.read().unwrap();
+        self.dag.resolve(reference)?;
+        let overlay = capture_overlay(vm, &mappings)?;
+        let backup = overlay.mounts.clone();
+        if reference != "HEAD" && self.dag.current_branch().is_some() {
+            self.dag.record(overlay, None, None);
+        }
         let id = self.dag.checkout(reference, |mounts| {
-            let backup = crate::snapshot::capture_cow_workspaces(vm, &mappings)?;
             Self::replace_overlays(vm, mounts, Some(&backup))?;
             Ok(())
         })?;
@@ -370,7 +397,8 @@ impl CloakShell {
         self.dag.list()
     }
 
-    /// Compare two staged states without executing a command or reading the host.
+    /// Compare two captured states without executing a command or reading the host. Changes since
+    /// the last capture are not included; call [`Self::checkpoint`] first to compare them.
     pub fn diff(&self, from: &str, to: &str) -> Result<SnapshotDiff> {
         self.dag.diff(from, to)
     }
@@ -632,21 +660,7 @@ impl CloakShell {
     /// List immediate guest-visible names in a `:cow` directory, including dotfiles.
     /// Pass an empty relative path for the mount root.
     pub fn list_workspace_dir(&self, guest_path: &str, rel_path: &str) -> Result<Vec<String>> {
-        validate_relative(rel_path)?;
-        if !self
-            .workspaces
-            .read()
-            .unwrap()
-            .iter()
-            .any(|ws| ws.copy_on_write && ws.guest_path == guest_path)
-        {
-            return Err(CloakError::InvalidMount(guest_path.to_owned()));
-        }
-        let parts: Vec<_> = rel_path
-            .split('/')
-            .filter(|part| !part.is_empty())
-            .map(str::to_owned)
-            .collect();
+        let parts = self.workspace_path(guest_path, rel_path)?;
         let script = r#"
 cd "$1" || exit 1
 shift
@@ -661,6 +675,7 @@ done"#;
             script,
             guest_path,
             &parts,
+            None,
             "list_workspace_dir",
         )?;
         let mut names = bytes
@@ -677,10 +692,55 @@ done"#;
 
     /// Read the staged (or underlying host) bytes of `rel_path` in a `:cow` mount.
     pub fn read_workspace_file(&self, guest_path: &str, rel_path: &str) -> Result<Option<Vec<u8>>> {
-        validate_relative(rel_path)?;
+        let parts = self.workspace_path(guest_path, rel_path)?;
         self.vm()?
-            .read_workspace_file(guest_path, rel_path)
+            .read_workspace_file(guest_path, &parts.join("/"))
             .map_err(|e| CloakError::Vm(format!("read_workspace_file({rel_path}): {e}")))
+    }
+
+    /// Stage `data` as the content of `rel_path` in a `:cow` mount, creating missing parent
+    /// directories. The host file stays unchanged until [`Self::commit_workspace`].
+    ///
+    /// Refuses to pass through or replace symlinks and to overwrite anything but a regular file.
+    /// An existing file keeps its mode.
+    pub fn write_workspace_file(
+        &self,
+        guest_path: &str,
+        rel_path: &str,
+        data: &[u8],
+    ) -> Result<()> {
+        let parts = self.workspace_path(guest_path, rel_path)?;
+        if parts.is_empty() || rel_path.ends_with('/') {
+            return Err(CloakError::InvalidMount(format!(
+                "workspace path {rel_path:?} does not name a file"
+            )));
+        }
+        crate::snapshot::exec_on_paths(
+            self.vm()?,
+            WRITE_FILE_SCRIPT,
+            guest_path,
+            &parts,
+            Some(data.to_vec()),
+            "write_workspace_file",
+        )?;
+        Ok(())
+    }
+
+    /// Split a path relative to a `:cow` mount, rejecting other mounts and traversal.
+    fn workspace_path(&self, guest_path: &str, rel_path: &str) -> Result<Vec<String>> {
+        let parts = relative_parts(rel_path)?;
+        if !self
+            .workspaces
+            .read()
+            .unwrap()
+            .iter()
+            .any(|ws| ws.copy_on_write && ws.guest_path == guest_path)
+        {
+            return Err(CloakError::InvalidMount(format!(
+                "{guest_path:?} is not a :cow mount"
+            )));
+        }
+        Ok(parts)
     }
 
     /// Commit staged `:cow` edits for `guest_path` back to the real host directory.
@@ -769,13 +829,34 @@ fn reject_name_conflict(registry: &ProgramRegistry, prog: &RegisteredProgram) ->
     }
 }
 
-fn validate_relative(path: &str) -> Result<()> {
+/// Write stdin to the file below `$1` named by the remaining arguments, one path component each.
+const WRITE_FILE_SCRIPT: &str = r#"
+fail() { echo "$1" >&2; exit 1; }
+cd "$1" || exit 1
+shift
+while [ $# -gt 1 ]; do
+    [ ! -L "./$1" ] || fail "symlink in path: $1"
+    [ -d "./$1" ] || mkdir "./$1" || exit 1
+    cd "./$1" || exit 1
+    shift
+done
+[ ! -L "./$1" ] || fail "is a symlink: $1"
+[ ! -e "./$1" ] || [ -f "./$1" ] || fail "not a regular file: $1"
+cat > "./$1""#;
+
+/// Split a relative path into components without `.` and empty ones. Rejects absolute paths, NUL
+/// and every `..`, even one that would stay inside.
+fn relative_parts(path: &str) -> Result<Vec<String>> {
     if path.starts_with('/') || path.contains('\0') || path.split('/').any(|part| part == "..") {
         return Err(CloakError::InvalidMount(format!(
             "invalid workspace path {path:?}"
         )));
     }
-    Ok(())
+    Ok(path
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "."))
+        .map(str::to_owned)
+        .collect())
 }
 
 fn restore_vm_from_ram(ram: &unkernel_rs::RamSnapshot) -> Result<Vm> {
@@ -902,5 +983,88 @@ mod tests {
             CloakShell::boot(cfg),
             Err(CloakError::InvalidProgram(_))
         ));
+    }
+
+    #[test]
+    fn workspace_paths_never_traverse() {
+        for path in [
+            "/",
+            "/etc/passwd",
+            "//x",
+            "..",
+            "../x",
+            "a/..",
+            "a/../b",
+            "a//../b",
+            "./..",
+            "a\0b",
+        ] {
+            assert!(relative_parts(path).is_err(), "{path:?}");
+        }
+        assert!(relative_parts("").unwrap().is_empty());
+        assert_eq!(
+            relative_parts("./a//b/./..c/d../").unwrap(),
+            ["a", "b", "..c", "d.."]
+        );
+        // Every string over the interesting alphabet is rejected or yields plain components.
+        let mut paths = vec![String::new()];
+        for _ in 0..6 {
+            let longer = paths
+                .iter()
+                .flat_map(|p| ["/", ".", "a", "\0"].map(|c| format!("{p}{c}")));
+            paths = longer.chain([String::new()]).collect();
+            for path in &paths {
+                for part in relative_parts(path).unwrap_or_default() {
+                    assert!(!part.is_empty() && part != "." && part != "..", "{path:?}");
+                    assert!(!part.contains(['/', '\0']), "{path:?}");
+                }
+            }
+        }
+    }
+
+    /// Run the guest script with the host `sh` to check it without a VM.
+    #[cfg(unix)]
+    #[test]
+    fn write_script_stays_below_the_mount() {
+        use std::process::{Command, Stdio};
+
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("mount");
+        let outside = outer.path().join("outside");
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("f"), "outside").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("out")).unwrap();
+        std::os::unix::fs::symlink(outside.join("f"), root.join("link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("new"), root.join("dangling")).unwrap();
+        let write = |parts: &[&str]| {
+            let mut child = Command::new("sh")
+                .args(["-c", WRITE_FILE_SCRIPT, "_"])
+                .arg(&root)
+                .args(parts)
+                .stdin(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            // A refused write may close the pipe before it reads the data.
+            let _ = std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"\0data");
+            child.wait().unwrap().success()
+        };
+        for parts in [
+            &["out", "f"][..],
+            &["out", "new"],
+            &["link"],
+            &["dangling"],
+            &["dir"],
+        ] {
+            assert!(!write(parts), "{parts:?}");
+        }
+        assert_eq!(std::fs::read(outside.join("f")).unwrap(), b"outside");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+        for parts in [&["dir", "f"][..], &["-n", "$(x) *", "-e"], &["dir", "f"]] {
+            assert!(write(parts), "{parts:?}");
+            let path = parts.iter().fold(root.clone(), |p, part| p.join(part));
+            assert_eq!(std::fs::read(path).unwrap(), b"\0data");
+        }
     }
 }

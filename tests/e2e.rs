@@ -1249,6 +1249,87 @@ fn e2e_manual_checkpoints_across_mounts() {
     );
 }
 
+#[test]
+fn e2e_branches_keep_competing_attempts_and_host_writes_stay_inside() {
+    let host = tempfile::tempdir().unwrap();
+    std::fs::write(host.path().join("seed"), "original").unwrap();
+    let mut shell = CloakShell::boot(
+        base_config()
+            .with_snapshot_mode(SnapshotMode::WorkspaceFast)
+            .with_cow_mount(host.path(), "/work"),
+    )
+    .unwrap();
+    let base = shell.branch("a", None).unwrap();
+    assert_eq!(shell.branch("b", Some("a")).unwrap(), base);
+    assert_eq!(shell.current_branch(), None);
+
+    // The last command of each attempt is saved by the switch itself.
+    shell.checkout("a").unwrap();
+    sh_ok(&mut shell, "echo one > /work/seed");
+    sh_ok(&mut shell, "echo a > /work/only-a");
+    shell.checkout("b").unwrap();
+    assert_eq!(
+        sh_ok(&mut shell, "cat /work/seed; ls /work"),
+        "originalseed\n"
+    );
+    // More data than one guest request may carry.
+    let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    shell
+        .write_workspace_file("/work", "new dir/-big", &big)
+        .unwrap();
+    shell.checkout("a").unwrap();
+    assert_eq!(shell.current_branch(), Some("a"));
+    assert_eq!(sh_ok(&mut shell, "cat /work/seed /work/only-a"), "one\na\n");
+    let diff = shell.diff("a", "b").unwrap();
+    assert_eq!(diff.added, ["/work/new dir", "/work/new dir/-big"]);
+    assert_eq!(diff.modified, ["/work/seed"]);
+    assert_eq!(diff.deleted, ["/work/only-a"]);
+    shell.checkout("b").unwrap();
+    assert_eq!(
+        shell
+            .read_workspace_file("/work", "./new dir//-big")
+            .unwrap(),
+        Some(big)
+    );
+
+    // The guest cannot create symlinks that leave the mount, but the host may contain them.
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("f"), "safe").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), host.path().join("out")).unwrap();
+    sh_ok(
+        &mut shell,
+        "cd /work && ln -s 'new dir' dirlink && ln -s seed link && echo safe > /tmp/f",
+    );
+    for path in [
+        "out/f",
+        "dirlink/f",
+        "link",
+        "../tmp/f",
+        "/tmp/f",
+        "",
+        "new dir",
+        "x/",
+    ] {
+        assert!(
+            shell.write_workspace_file("/work", path, b"bad").is_err(),
+            "{path:?}"
+        );
+    }
+    assert!(!matches!(
+        shell.read_workspace_file("/work", "out/f"),
+        Ok(Some(_))
+    ));
+    assert!(shell.write_workspace_file("/tmp", "f", b"bad").is_err());
+    assert_eq!(sh_ok(&mut shell, "cat /tmp/f /work/link"), "safe\noriginal");
+    assert_eq!(std::fs::read(outside.path().join("f")).unwrap(), b"safe");
+    assert_eq!(
+        std::fs::read(host.path().join("seed")).unwrap(),
+        b"original"
+    );
+    assert!(!host.path().join("new dir").exists());
+}
+
 /// Run `script` in the guest, require success, and return its stdout.
 fn sh_ok(shell: &mut CloakShell, script: &str) -> String {
     let out = shell.exec(script).unwrap();

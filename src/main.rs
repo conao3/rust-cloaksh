@@ -143,8 +143,9 @@ const REPL_HELP: &str = "\
 :help                  Show this help
 :undo [n]              Restore the state before the last n commands (default: 1)
 :checkpoint <name>     Name the current :cow state
-:checkout <ref>        Restore :cow state by name, full ID or HEAD and reset undo history
-:snapshots             List workspace nodes, parents and names
+:branch <name> [ref]   Create a branch at the current :cow state or at ref
+:checkout <ref>        Restore a branch, checkpoint, full ID or HEAD and reset undo history
+:snapshots             List workspace nodes, parents, checkpoints and branches
 :diff <from> <to>      Compare two workspace snapshots
 :diff                  List staged :cow changes
 :commit [path]         Apply staged changes to the host (default: /work)
@@ -159,6 +160,7 @@ enum ReplInput<'a> {
     Help,
     Undo(usize),
     Checkpoint(&'a str),
+    Branch(&'a str, Option<&'a str>),
     Checkout(&'a str),
     Snapshots,
     Compare(&'a str, &'a str),
@@ -203,6 +205,11 @@ fn parse_repl_input(line: &str) -> Result<ReplInput<'_>, &'static str> {
             [name] if command == ":checkpoint" => Ok(ReplInput::Checkpoint(name)),
             [reference] => Ok(ReplInput::Checkout(reference)),
             _ => Err("usage: :checkpoint <name> or :checkout <ref>"),
+        },
+        ":branch" => match args.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [name] => Ok(ReplInput::Branch(name, None)),
+            [name, reference] => Ok(ReplInput::Branch(name, Some(reference))),
+            _ => Err("usage: :branch <name> [ref]"),
         },
         ":snapshots" if args.is_empty() => Ok(ReplInput::Snapshots),
         ":diff" => match args.split_whitespace().collect::<Vec<_>>().as_slice() {
@@ -282,6 +289,10 @@ fn run_repl(cfg: CloakConfig) -> cloaksh::Result<()> {
             ReplInput::Checkpoint(name) => match shell.checkpoint(name) {
                 Ok(id) => writeln!(stdout, "{id}")?,
                 Err(e) => eprintln!("[checkpoint error] {e}"),
+            },
+            ReplInput::Branch(name, from) => match shell.branch(name, from) {
+                Ok(id) => writeln!(stdout, "{id}")?,
+                Err(e) => eprintln!("[branch error] {e}"),
             },
             ReplInput::Checkout(reference) => match shell.checkout(reference) {
                 Ok(id) => writeln!(stdout, "{id}")?,
@@ -375,6 +386,14 @@ mod tests {
             parse_repl_input(":checkout base"),
             Ok(ReplInput::Checkout("base"))
         );
+        assert_eq!(
+            parse_repl_input(":branch try"),
+            Ok(ReplInput::Branch("try", None))
+        );
+        assert_eq!(
+            parse_repl_input(":branch  try base "),
+            Ok(ReplInput::Branch("try", Some("base")))
+        );
         assert_eq!(parse_repl_input(":snapshots"), Ok(ReplInput::Snapshots));
         assert_eq!(
             parse_repl_input(":diff base HEAD"),
@@ -415,6 +434,8 @@ mod tests {
             ":undo 18446744073709551616",
             ":diff /work",
             ":checkpoint",
+            ":branch",
+            ":branch a b c",
             ":checkout a b",
             ":snapshots a",
             ":diff a b c",

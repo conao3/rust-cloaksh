@@ -166,37 +166,53 @@ that `:commit` has already written to the host.
 Use the REPL to keep several alternatives in one shell session.
 
 ```text
-:checkpoint base
+:branch first
+:branch second
+:checkout first
 printf 'first' > /work/result
-:checkpoint first
-:checkout base
+:checkout second
 printf 'second' > /work/result
-:checkpoint second
+:checkpoint done
 :diff first second
 :snapshots
 :checkout first
 ```
 
-A reference is a checkpoint name, a full SHA-256 node ID, or `HEAD` (the last
-captured or restored node). Names are single words. Reusing a name moves it.
-Each node hashes its parent and a canonical representation of all staged
-`:cow` entries, modes, symlink targets and deletions. Unchanged captures reuse
-the current node. The graph retains distinct overlays in memory for the
+A reference is a branch, a checkpoint name, a full SHA-256 node ID, or `HEAD`
+(the last captured or restored node). Names are single words.
+
+- `:checkpoint <name>` names the current staged state. Reusing the name moves it.
+- `:branch <name> [ref]` creates a branch at the current staged state or at
+  `ref`, without switching. The name must not be in use.
+- `:checkout <ref>` replaces the staged changes on the captured mounts and
+  clears the command undo stack on success. Checking out a branch makes it
+  current: it then follows every capture, `:undo` and restore. Leaving a branch
+  first saves its staged state on it. Any other checkout leaves no branch
+  current, except `HEAD`, which drops uncaptured changes and keeps the branch.
+  Without a current branch, save pending work with `:checkpoint` first.
+- `:diff <from> <to>` compares two captured nodes. To include changes made since
+  the last capture, use `:checkpoint` first.
+
+File contents are stored once per SHA-256 hash. Each node hashes its parent and
+a tree of all staged `:cow` entries, modes, symlink targets and deletions.
+Unchanged captures reuse the current node. The graph stays in memory for the
 session, including automatic pre-command captures beyond the undo limit.
 Use manual snapshot mode to record only explicit captures.
 
-Checkout replaces staged changes on the captured mounts and clears the
-command undo stack on success. Save pending work with `:checkpoint` first.
 Guest RAM and files outside those mounts stay live. Snapshots depend on the
 host base remaining stable across comparisons and restores.
 
-In Rust, `CloakShell::checkpoint` and `checkout` return the node ID.
-`snapshots()` lists IDs, parent IDs, names and the current head. `diff(from, to)`
-returns sorted absolute guest paths in `added`, `modified` and `deleted`.
-For live inspection, use `read_workspace_file("/work", "result")` for bytes,
+In Rust, `CloakShell::checkpoint`, `branch` and `checkout` return the node ID.
+`snapshots()` lists IDs, parent IDs, checkpoints, branches and the current head,
+and `current_branch()` names the current branch. `diff(from, to)` returns sorted
+absolute guest paths in `added`, `modified` and `deleted`.
+
+For live inspection of a `:cow` mount, use `read_workspace_file("/work", "result")`
+for bytes, `write_workspace_file("/work", "dir/result", data)` to stage a file,
 `list_workspace_dir("/work", "")` for sorted immediate names including dotfiles,
 and `workspace_diff("/work")` for staged changes against the host.
-These operations consume no undo steps.
+Paths are relative to the mount. Absolute paths and `..` are rejected, and
+listing and writing do not follow symlinks. These operations consume no undo steps.
 
 The sample host commands are the native `rg` bridge and a mock `gh` that returns
 fixed data; the mock reads its token from `CLOAK_GH_TOKEN`. Use
@@ -215,6 +231,7 @@ values of the wrong type are rejected rather than treated as defaults.
 - `cloak_undo`: Roll back `steps` commands
 - `cloak_snapshot` / `cloak_restore` / `cloak_history`: Named checkpoints and history inspection
 - `cloak_diff` / `cloak_commit` / `cloak_discard`: `:cow` workspace review, apply, and discard
+- `cloak_checkpoint` / `cloak_branch` / `cloak_checkout` / `cloak_compare` / `cloak_nodes`: Branch `:cow` workspaces and compare the results
 - `cloak_programs`: List host-bridged commands available inside the guest
 
 ## Development & Verification

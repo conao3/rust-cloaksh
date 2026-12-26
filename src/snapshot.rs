@@ -242,7 +242,7 @@ done
 "#;
     let mut out = Vec::with_capacity(rel_paths.len());
     for batch in path_batches(rel_paths) {
-        let stdout = exec_on_paths(vm, script, guest_root, batch, "inspect_guest_entries")?;
+        let stdout = exec_on_paths(vm, script, guest_root, batch, None, "inspect_guest_entries")?;
         parse_guest_entries(&stdout, &mut out);
     }
     Ok(out)
@@ -269,18 +269,20 @@ fn path_batches(mut paths: &[String]) -> impl Iterator<Item = &[String]> {
     })
 }
 
-/// Run `script` as root with `guest_root` as `$1`, followed by `paths`.
+/// Run `script` as root with `guest_root` as `$1`, followed by `paths`, and optional `stdin`.
 pub(crate) fn exec_on_paths(
     vm: &Vm,
     script: &str,
     guest_root: &str,
     paths: &[String],
+    stdin: Option<Vec<u8>>,
     what: &str,
 ) -> Result<Vec<u8>> {
     let mut args: Vec<String> = ["-c", script, "_", guest_root].map(String::from).into();
     args.extend(paths.iter().cloned());
     let mut opts = ExecOptions::new("sh", args);
     opts.user = Some("root".to_string());
+    opts.stdin = stdin;
     opts.timeout_ms = Some(10_000);
     let res = vm
         .exec(&opts)
@@ -399,7 +401,7 @@ pub fn replay_cow_workspace(vm: &Vm, ws: &CapturedCowWorkspace) -> Result<(usize
     if !ws.deleted.is_empty() {
         let script = r#"cd "$1" && shift && for p in "$@"; do rm -rf -- "$p"; done"#;
         for batch in path_batches(&ws.deleted) {
-            exec_on_paths(vm, script, &ws.guest_path, batch, "replay deletions")?;
+            exec_on_paths(vm, script, &ws.guest_path, batch, None, "replay deletions")?;
         }
         replayed_deletions = ws.deleted.len();
     }
@@ -432,7 +434,14 @@ done"#;
             })
             .collect();
         for batch in path_batches(&typed) {
-            exec_on_paths(vm, script, &ws.guest_path, batch, "replay type changes")?;
+            exec_on_paths(
+                vm,
+                script,
+                &ws.guest_path,
+                batch,
+                None,
+                "replay type changes",
+            )?;
         }
 
         let tar_bytes = build_ustar_archive(&ws.entries);
