@@ -1142,3 +1142,109 @@ fn e2e_many_host_programs_are_installed() {
     );
     sh.shutdown();
 }
+
+#[test]
+fn e2e_branching_workspace_inspection_and_undo() {
+    let host = tempfile::tempdir().unwrap();
+    std::fs::write(host.path().join("seed"), b"original").unwrap();
+    std::fs::write(host.path().join("remove"), b"remove").unwrap();
+    let cfg = base_config()
+        .with_cow_mount(host.path(), "/work")
+        .with_snapshot_mode(SnapshotMode::WorkspaceFast);
+    let mut shell = CloakShell::boot(cfg).unwrap();
+    let base = shell.checkpoint("base").unwrap();
+    assert_eq!(
+        shell
+            .exec("cd /work && printf left > seed && rm remove && printf '\\001' > '.new file'")
+            .unwrap()
+            .exit_code,
+        Some(0)
+    );
+    let left = shell.checkpoint("left").unwrap();
+    assert_eq!(
+        shell.list_workspace_dir("/work", "").unwrap(),
+        [".new file", "seed"]
+    );
+    assert_eq!(
+        shell.read_workspace_file("/work", ".new file").unwrap(),
+        Some(vec![1])
+    );
+    assert!(shell.list_workspace_dir("/work", "../").is_err());
+    assert!(shell.read_workspace_file("/work", "/etc/passwd").is_err());
+    assert_eq!(shell.history().len(), 1);
+    assert!(shell.checkout("unknown").is_err());
+    assert_eq!(shell.history().len(), 1);
+    let diff = shell.diff("base", &left).unwrap();
+    assert_eq!(diff.added, ["/work/.new file"]);
+    assert_eq!(diff.modified, ["/work/seed"]);
+    assert_eq!(diff.deleted, ["/work/remove"]);
+
+    shell.checkout(&base).unwrap();
+    assert!(shell.history().is_empty());
+    assert_eq!(
+        shell.list_workspace_dir("/work", "").unwrap(),
+        ["remove", "seed"]
+    );
+    shell.exec("printf right > /work/seed").unwrap();
+    let right = shell.checkpoint("right").unwrap();
+    assert_ne!(left, right);
+    assert_eq!(
+        shell
+            .snapshots()
+            .iter()
+            .filter(|n| n.parent.as_ref() == Some(&base))
+            .count(),
+        2
+    );
+    shell.undo().unwrap();
+    assert_eq!(
+        shell.diff("base", "HEAD").unwrap(),
+        cloaksh::SnapshotDiff::default()
+    );
+    for (name, bytes) in [("left", "left"), ("right", "right")] {
+        shell.checkout(name).unwrap();
+        assert_eq!(
+            shell.read_workspace_file("/work", "seed").unwrap().unwrap(),
+            bytes.as_bytes()
+        );
+    }
+    assert_eq!(
+        std::fs::read(host.path().join("seed")).unwrap(),
+        b"original"
+    );
+}
+
+#[test]
+fn e2e_manual_checkpoints_across_mounts() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let mut shell = CloakShell::boot(
+        base_config()
+            .with_snapshot_mode(SnapshotMode::Manual)
+            .with_cow_mount(a.path(), "/a")
+            .with_cow_mount(b.path(), "/b"),
+    )
+    .unwrap();
+    shell.checkpoint("start").unwrap();
+    let setup = shell.exec(
+        "mkdir '/a/sub dir' && printf a > '/a/sub dir/f' && printf b > /b/f && ln -s 'sub dir' /a/link"
+    ).unwrap();
+    assert_eq!(setup.exit_code, Some(0), "{}", setup.stderr);
+    shell.checkpoint("files").unwrap();
+    assert!(shell.history().is_empty());
+    assert_eq!(
+        shell.diff("start", "files").unwrap().added,
+        ["/a/link", "/a/sub dir", "/a/sub dir/f", "/b/f"]
+    );
+    assert!(shell.list_workspace_dir("/a", "link").is_err());
+    assert!(shell.list_workspace_dir("/missing", "").is_err());
+    shell.checkout("start").unwrap();
+    assert!(shell.list_workspace_dir("/a", "").unwrap().is_empty());
+    assert_eq!(shell.read_workspace_file("/b", "f").unwrap(), None);
+    shell.checkout("files").unwrap();
+    assert_eq!(shell.list_workspace_dir("/a", "sub dir").unwrap(), ["f"]);
+    assert_eq!(
+        shell.read_workspace_file("/b", "f").unwrap(),
+        Some(vec![b'b'])
+    );
+}

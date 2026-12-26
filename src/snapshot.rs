@@ -6,6 +6,7 @@
 //! can be rolled back or forked cleanly.
 
 use crate::bridge::WorkspaceMapping;
+use crate::dag::{Dag, Overlay, guest_path};
 use crate::error::{CloakError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -129,6 +130,11 @@ pub fn capture_cow_workspaces(
     vm: &Vm,
     workspaces: &[WorkspaceMapping],
 ) -> Result<Vec<CapturedCowWorkspace>> {
+    Ok(capture_overlay(vm, workspaces)?.mounts)
+}
+
+pub(crate) fn capture_overlay(vm: &Vm, workspaces: &[WorkspaceMapping]) -> Result<Overlay> {
+    let mut created = std::collections::BTreeSet::new();
     let mut captured = Vec::new();
     for ws in workspaces {
         if !ws.copy_on_write {
@@ -146,7 +152,12 @@ pub fn capture_cow_workspaces(
             .collect();
         if !dirty_paths.is_empty() {
             let meta = inspect_guest_entries(vm, &ws.guest_path, &dirty_paths)?;
-            for (rel, kind) in meta {
+            // Metadata inspection strips the target annotation from symlink paths.
+            // dirty_paths puts every creation before the modified entries.
+            for (index, (rel, kind)) in meta.into_iter().enumerate() {
+                if index < diff.created.len() {
+                    created.insert(guest_path(&ws.guest_path, &rel));
+                }
                 match kind {
                     GuestEntryMeta::Symlink(target) => {
                         entries.insert(rel, CowEntrySnapshot::Symlink { target });
@@ -187,7 +198,10 @@ pub fn capture_cow_workspaces(
             deleted: diff.deleted,
         });
     }
-    Ok(captured)
+    Ok(Overlay {
+        mounts: captured,
+        created,
+    })
 }
 
 enum GuestEntryMeta {
@@ -256,7 +270,7 @@ fn path_batches(mut paths: &[String]) -> impl Iterator<Item = &[String]> {
 }
 
 /// Run `script` as root with `guest_root` as `$1`, followed by `paths`.
-fn exec_on_paths(
+pub(crate) fn exec_on_paths(
     vm: &Vm,
     script: &str,
     guest_root: &str,
@@ -313,8 +327,33 @@ pub fn capture_snapshot(
     capture_ram: bool,
     registry_version: u64,
 ) -> Result<CloakSnapshot> {
+    capture_tracked(
+        vm,
+        workspaces,
+        id,
+        label,
+        command,
+        mode,
+        capture_ram,
+        registry_version,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn capture_tracked(
+    vm: &Vm,
+    workspaces: &[WorkspaceMapping],
+    id: u64,
+    label: Option<String>,
+    command: Option<String>,
+    mode: SnapshotMode,
+    capture_ram: bool,
+    registry_version: u64,
+    dag: Option<&mut Dag>,
+) -> Result<CloakSnapshot> {
     let t0 = Instant::now();
-    let cow_state = capture_cow_workspaces(vm, workspaces)?;
+    let overlay = capture_overlay(vm, workspaces)?;
     let ram = if capture_ram {
         Some(
             vm.ram_snapshot()
@@ -330,6 +369,13 @@ pub fn capture_snapshot(
         )
     } else {
         None
+    };
+    let cow_state = if let Some(dag) = dag {
+        let mounts = overlay.mounts.clone();
+        dag.record(overlay, Some(id), None);
+        mounts
+    } else {
+        overlay.mounts
     };
     Ok(CloakSnapshot {
         id,

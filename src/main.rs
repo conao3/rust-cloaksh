@@ -69,7 +69,7 @@ enum Commands {
         #[arg(required = true)]
         cmd: Vec<String>,
     },
-    /// Interactive hybrid shell REPL with built-in `:undo`, `:diff`, `:commit`, `:discard`, `:history`, `:programs`.
+    /// Interactive hybrid shell REPL with workspace checkpoints and undo. See `:help`.
     Repl,
     /// Run the JSON-RPC 2.0 MCP server over stdio for AI agents.
     Mcp,
@@ -142,6 +142,10 @@ fn process_exit_code(exit_code: Option<i32>, signal: Option<i32>) -> i32 {
 const REPL_HELP: &str = "\
 :help                  Show this help
 :undo [n]              Restore the state before the last n commands (default: 1)
+:checkpoint <name>     Name the current :cow state
+:checkout <ref>        Restore :cow state by name, full ID or HEAD and reset undo history
+:snapshots             List workspace nodes, parents and names
+:diff <from> <to>      Compare two workspace snapshots
 :diff                  List staged :cow changes
 :commit [path]         Apply staged changes to the host (default: /work)
 :discard [path]        Discard staged changes (default: /work)
@@ -154,6 +158,10 @@ enum ReplInput<'a> {
     Empty,
     Help,
     Undo(usize),
+    Checkpoint(&'a str),
+    Checkout(&'a str),
+    Snapshots,
+    Compare(&'a str, &'a str),
     Diff,
     Commit(&'a str),
     Discard(&'a str),
@@ -190,11 +198,22 @@ fn parse_repl_input(line: &str) -> Result<ReplInput<'_>, &'static str> {
         ":commit" => Ok(ReplInput::Commit(path)),
         ":discard" => Ok(ReplInput::Discard(path)),
         ":help" if args.is_empty() => Ok(ReplInput::Help),
-        ":diff" if args.is_empty() => Ok(ReplInput::Diff),
+        ":checkpoint" | ":checkout" => match args.split_whitespace().collect::<Vec<_>>().as_slice()
+        {
+            [name] if command == ":checkpoint" => Ok(ReplInput::Checkpoint(name)),
+            [reference] => Ok(ReplInput::Checkout(reference)),
+            _ => Err("usage: :checkpoint <name> or :checkout <ref>"),
+        },
+        ":snapshots" if args.is_empty() => Ok(ReplInput::Snapshots),
+        ":diff" => match args.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [] => Ok(ReplInput::Diff),
+            [from, to] => Ok(ReplInput::Compare(from, to)),
+            _ => Err("usage: :diff [<from> <to>]"),
+        },
         ":history" if args.is_empty() => Ok(ReplInput::History),
         ":programs" if args.is_empty() => Ok(ReplInput::Programs),
         ":quit" | ":exit" if args.is_empty() => Ok(ReplInput::Quit),
-        ":help" | ":diff" | ":history" | ":programs" | ":quit" | ":exit" => {
+        ":help" | ":snapshots" | ":history" | ":programs" | ":quit" | ":exit" => {
             Err("this REPL command does not accept arguments; see :help")
         }
         // The guest shell owns shell syntax. Preserve its input verbatim.
@@ -237,6 +256,23 @@ fn run_repl(cfg: CloakConfig) -> cloaksh::Result<()> {
                     rep.snapshot_id, rep.restore_ms, rep.ram_restored
                 )?,
                 Err(e) => eprintln!("[undo error] {e}"),
+            },
+            ReplInput::Checkpoint(name) => match shell.checkpoint(name) {
+                Ok(id) => writeln!(stdout, "{id}")?,
+                Err(e) => eprintln!("[checkpoint error] {e}"),
+            },
+            ReplInput::Checkout(reference) => match shell.checkout(reference) {
+                Ok(id) => writeln!(stdout, "{id}")?,
+                Err(e) => eprintln!("[checkout error] {e}"),
+            },
+            ReplInput::Snapshots => writeln!(
+                stdout,
+                "{}",
+                serde_json::to_string_pretty(&shell.snapshots())?
+            )?,
+            ReplInput::Compare(from, to) => match shell.diff(from, to) {
+                Ok(diff) => writeln!(stdout, "{}", serde_json::to_string_pretty(&diff)?)?,
+                Err(e) => eprintln!("[diff error] {e}"),
             },
             ReplInput::Diff => match shell.diff_all_workspaces() {
                 Ok(diffs) => writeln!(stdout, "{}", serde_json::to_string_pretty(&diffs)?)?,
@@ -309,6 +345,20 @@ mod tests {
 
     #[test]
     fn repl_parses_exact_builtins_without_touching_shell_input() {
+        assert_eq!(
+            parse_repl_input(":checkpoint base"),
+            Ok(ReplInput::Checkpoint("base"))
+        );
+        assert_eq!(
+            parse_repl_input(":checkout base"),
+            Ok(ReplInput::Checkout("base"))
+        );
+        assert_eq!(parse_repl_input(":snapshots"), Ok(ReplInput::Snapshots));
+        assert_eq!(
+            parse_repl_input(":diff base HEAD"),
+            Ok(ReplInput::Compare("base", "HEAD"))
+        );
+        assert_eq!(parse_repl_input(":diff"), Ok(ReplInput::Diff));
         assert_eq!(parse_repl_input("  :help  "), Ok(ReplInput::Help));
         assert_eq!(parse_repl_input("\t:undo\t2\t"), Ok(ReplInput::Undo(2)));
         assert_eq!(parse_repl_input(":undo"), Ok(ReplInput::Undo(1)));
@@ -331,6 +381,10 @@ mod tests {
             ":undo 1 2",
             ":undo 18446744073709551616",
             ":diff /work",
+            ":checkpoint",
+            ":checkout a b",
+            ":snapshots a",
+            ":diff a b c",
             ":quit extra",
         ] {
             assert!(parse_repl_input(line).is_err(), "{line}");

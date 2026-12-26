@@ -6,11 +6,12 @@ use crate::bridge::{
     CLOAK_BRIDGE_BINARY, GUEST_BRIDGE_PATH, HostContext, ProgramRegistry, RegisteredProgram,
     VsockBridgeServer, WorkspaceMapping, normalize_posix_path,
 };
+use crate::dag::{Dag, SnapshotDiff, SnapshotNode};
 use crate::error::{CloakError, Result};
 use crate::mcp_bridge::{BridgedMcpTool, McpBridgeClient, McpBridgeConfig};
 use crate::snapshot::{
-    CloakSnapshot, RestoreReport, SnapshotHistory, SnapshotMode, SnapshotSummary, capture_snapshot,
-    replay_cow_workspace,
+    CapturedCowWorkspace, CloakSnapshot, RestoreReport, SnapshotHistory, SnapshotMode,
+    SnapshotSummary, capture_overlay, capture_tracked, replay_cow_workspace,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -137,6 +138,7 @@ pub struct CloakShell {
     registry: ProgramRegistry,
     workspaces: Arc<RwLock<Vec<WorkspaceMapping>>>,
     history: SnapshotHistory,
+    dag: Dag,
     named_snapshots: BTreeMap<String, CloakSnapshot>,
     mcp_clients: Vec<Arc<McpBridgeClient>>,
 }
@@ -208,6 +210,7 @@ impl CloakShell {
             registry,
             workspaces: workspaces_arc,
             history,
+            dag: Dag::default(),
             named_snapshots: BTreeMap::new(),
             mcp_clients: Vec::new(),
         })
@@ -279,36 +282,9 @@ impl CloakShell {
     ) -> Result<ExecOutput> {
         let (snapshot_id, snapshot_ms) = match self.config.snapshot_mode {
             SnapshotMode::Manual => (None, None),
-            SnapshotMode::WorkspaceFast => {
-                let id = self.history.alloc_id();
-                let ws = self.workspaces.read().unwrap().clone();
-                let snap = capture_snapshot(
-                    self.vm()?,
-                    &ws,
-                    id,
-                    None,
-                    command_label.clone(),
-                    SnapshotMode::WorkspaceFast,
-                    false,
-                    self.registry.version(),
-                )?;
-                let ms = snap.capture_duration.as_secs_f64() * 1000.0;
-                self.history.push(snap);
-                (Some(id), Some(ms))
-            }
-            SnapshotMode::FullRam => {
-                let id = self.history.alloc_id();
-                let ws = self.workspaces.read().unwrap().clone();
-                let snap = capture_snapshot(
-                    self.vm()?,
-                    &ws,
-                    id,
-                    None,
-                    command_label.clone(),
-                    SnapshotMode::FullRam,
-                    true,
-                    self.registry.version(),
-                )?;
+            mode => {
+                let snap = self.capture(mode, None, command_label)?;
+                let id = snap.id;
                 let ms = snap.capture_duration.as_secs_f64() * 1000.0;
                 self.history.push(snap);
                 (Some(id), Some(ms))
@@ -336,20 +312,66 @@ impl CloakShell {
         })
     }
 
+    fn capture(
+        &mut self,
+        mode: SnapshotMode,
+        label: Option<String>,
+        command: Option<String>,
+    ) -> Result<CloakSnapshot> {
+        let id = self.history.alloc_id();
+        let vm = self
+            .vm
+            .as_deref()
+            .ok_or_else(|| CloakError::Vm("VM is shut down".into()))?;
+        capture_tracked(
+            vm,
+            &self.workspaces.read().unwrap(),
+            id,
+            label,
+            command,
+            mode,
+            mode == SnapshotMode::FullRam,
+            self.registry.version(),
+            Some(&mut self.dag),
+        )
+    }
+
+    /// Name the current staged state without capturing RAM or consuming an undo step.
+    pub fn checkpoint(&mut self, name: &str) -> Result<String> {
+        Dag::validate_name(name)?;
+        let overlay = capture_overlay(self.vm()?, &self.workspaces.read().unwrap())?;
+        Ok(self.dag.record(overlay, None, Some(name)))
+    }
+
+    /// Restore a workspace node by name, full ID or HEAD. Start a fresh command history.
+    pub fn checkout(&mut self, reference: &str) -> Result<String> {
+        let vm = self
+            .vm
+            .as_deref()
+            .ok_or_else(|| CloakError::Vm("VM is shut down".into()))?;
+        let mappings = self.workspaces.read().unwrap();
+        let id = self.dag.checkout(reference, |mounts| {
+            let backup = crate::snapshot::capture_cow_workspaces(vm, &mappings)?;
+            Self::replace_overlays(vm, mounts, Some(&backup))?;
+            Ok(())
+        })?;
+        self.history.commit_pop_steps(self.history.len());
+        Ok(id)
+    }
+
+    /// List retained workspace nodes including siblings outside the undo window.
+    pub fn snapshots(&self) -> Vec<SnapshotNode> {
+        self.dag.list()
+    }
+
+    /// Compare two staged states without executing a command or reading the host.
+    pub fn diff(&self, from: &str, to: &str) -> Result<SnapshotDiff> {
+        self.dag.diff(from, to)
+    }
+
     /// Capture an explicit full snapshot (guest RAM + `:cow` workspaces).
     pub fn snapshot(&mut self, label: Option<&str>) -> Result<CloakSnapshot> {
-        let id = self.history.alloc_id();
-        let ws = self.workspaces.read().unwrap().clone();
-        let snap = capture_snapshot(
-            self.vm()?,
-            &ws,
-            id,
-            label.map(ToString::to_string),
-            None,
-            SnapshotMode::FullRam,
-            true,
-            self.registry.version(),
-        )?;
+        let snap = self.capture(SnapshotMode::FullRam, label.map(str::to_owned), None)?;
         if let Some(name) = label {
             self.named_snapshots.insert(name.to_string(), snap.clone());
         }
@@ -397,7 +419,7 @@ impl CloakShell {
         let mut total_entries = 0usize;
         let mut total_deletions = 0usize;
 
-        if let Some(ram) = &snap.ram {
+        let report = if let Some(ram) = &snap.ram {
             // Resume new VM from live RAM checkpoint FIRST, then retire old VM asynchronously
             // so teardown latency never blocks the undo() critical path.
             let restored_vm = Arc::new(restore_vm_from_ram(ram)?);
@@ -436,7 +458,7 @@ impl CloakShell {
                     }
                 })
                 .ok();
-            Ok(RestoreReport {
+            RestoreReport {
                 snapshot_id: snap.id,
                 label: snap.label.clone(),
                 mode: snap.mode,
@@ -444,49 +466,16 @@ impl CloakShell {
                 ram_restored: true,
                 cow_replayed_entries: total_entries,
                 cow_replayed_deletions: total_deletions,
-            })
+            }
         } else {
             // Fast in-place :cow workspace rollback (no VM restart!).
             // Keep a pre-discard capture to roll back if a replay fails mid-way.
             let vm = self.vm()?;
             let ws_mappings = self.workspaces.read().unwrap().clone();
             let pre_discard = crate::snapshot::capture_cow_workspaces(vm, &ws_mappings).ok();
-            let mut applied = Vec::new();
-            for ws in &snap.workspaces {
-                let step: Result<(usize, usize)> = (|| {
-                    vm.discard_workspace(&ws.guest_path).map_err(|e| {
-                        CloakError::Vm(format!("discard_workspace({}): {e}", ws.guest_path))
-                    })?;
-                    if !ws.is_empty() {
-                        replay_cow_workspace(vm, ws)
-                    } else {
-                        Ok((0, 0))
-                    }
-                })();
-                match step {
-                    Ok((e, d)) => {
-                        applied.push(ws.guest_path.as_str());
-                        total_entries += e;
-                        total_deletions += d;
-                    }
-                    Err(err) => {
-                        if let Some(ref prev) = pre_discard {
-                            for prev_ws in prev {
-                                if applied.contains(&prev_ws.guest_path.as_str())
-                                    || prev_ws.guest_path == ws.guest_path
-                                {
-                                    let _ = vm.discard_workspace(&prev_ws.guest_path);
-                                    if !prev_ws.is_empty() {
-                                        let _ = replay_cow_workspace(vm, prev_ws);
-                                    }
-                                }
-                            }
-                        }
-                        return Err(err);
-                    }
-                }
-            }
-            Ok(RestoreReport {
+            let (total_entries, total_deletions) =
+                Self::replace_overlays(vm, &snap.workspaces, pre_discard.as_deref())?;
+            RestoreReport {
                 snapshot_id: snap.id,
                 label: snap.label.clone(),
                 mode: snap.mode,
@@ -494,8 +483,54 @@ impl CloakShell {
                 ram_restored: false,
                 cow_replayed_entries: total_entries,
                 cow_replayed_deletions: total_deletions,
-            })
+            }
+        };
+        self.dag.restored(snap.id);
+        Ok(report)
+    }
+
+    fn replace_overlays(
+        vm: &Vm,
+        mounts: &[CapturedCowWorkspace],
+        pre_discard: Option<&[CapturedCowWorkspace]>,
+    ) -> Result<(usize, usize)> {
+        let (mut total_entries, mut total_deletions) = (0, 0);
+        let mut applied = Vec::new();
+        for ws in mounts {
+            let step: Result<(usize, usize)> = (|| {
+                vm.discard_workspace(&ws.guest_path).map_err(|e| {
+                    CloakError::Vm(format!("discard_workspace({}): {e}", ws.guest_path))
+                })?;
+                if !ws.is_empty() {
+                    replay_cow_workspace(vm, ws)
+                } else {
+                    Ok((0, 0))
+                }
+            })();
+            match step {
+                Ok((e, d)) => {
+                    applied.push(ws.guest_path.as_str());
+                    total_entries += e;
+                    total_deletions += d;
+                }
+                Err(err) => {
+                    if let Some(prev) = pre_discard {
+                        for prev_ws in prev {
+                            if applied.contains(&prev_ws.guest_path.as_str())
+                                || prev_ws.guest_path == ws.guest_path
+                            {
+                                let _ = vm.discard_workspace(&prev_ws.guest_path);
+                                if !prev_ws.is_empty() {
+                                    let _ = replay_cow_workspace(vm, prev_ws);
+                                }
+                            }
+                        }
+                    }
+                    return Err(err);
+                }
+            }
         }
+        Ok((total_entries, total_deletions))
     }
 
     /// Fork an independent child [`CloakShell`] branching from the current state.
@@ -543,6 +578,8 @@ impl CloakShell {
             }
         }
 
+        let mut dag = self.dag.clone();
+        dag.restored(snap.id);
         Ok(CloakShell {
             config: self.config.clone(),
             vm: Some(child_vm),
@@ -550,6 +587,7 @@ impl CloakShell {
             registry: child_registry,
             workspaces: child_workspaces,
             history: self.history.clone_history(),
+            dag,
             named_snapshots: self.named_snapshots.clone(),
             mcp_clients: self.mcp_clients.clone(),
         })
@@ -572,8 +610,55 @@ impl CloakShell {
         Ok(self.vm()?.diff_all_workspaces())
     }
 
+    /// List immediate guest-visible names in a `:cow` directory, including dotfiles.
+    /// Pass an empty relative path for the mount root.
+    pub fn list_workspace_dir(&self, guest_path: &str, rel_path: &str) -> Result<Vec<String>> {
+        validate_relative(rel_path)?;
+        if !self
+            .workspaces
+            .read()
+            .unwrap()
+            .iter()
+            .any(|ws| ws.copy_on_write && ws.guest_path == guest_path)
+        {
+            return Err(CloakError::InvalidMount(guest_path.to_owned()));
+        }
+        let parts: Vec<_> = rel_path
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let script = r#"
+cd "$1" || exit 1
+shift
+for part in "$@"; do
+    [ ! -L "./$part" ] && cd "./$part" || exit 1
+done
+for p in ./* ./.[!.]* ./..?*; do
+    if [ -e "$p" ] || [ -L "$p" ]; then printf '%s\0' "${p#./}"; fi
+done"#;
+        let bytes = crate::snapshot::exec_on_paths(
+            self.vm()?,
+            script,
+            guest_path,
+            &parts,
+            "list_workspace_dir",
+        )?;
+        let mut names = bytes
+            .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                String::from_utf8(s.to_vec())
+                    .map_err(|_| CloakError::Vm("non-UTF-8 workspace entry".into()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    }
+
     /// Read the staged (or underlying host) bytes of `rel_path` in a `:cow` mount.
     pub fn read_workspace_file(&self, guest_path: &str, rel_path: &str) -> Result<Option<Vec<u8>>> {
+        validate_relative(rel_path)?;
         self.vm()?
             .read_workspace_file(guest_path, rel_path)
             .map_err(|e| CloakError::Vm(format!("read_workspace_file({rel_path}): {e}")))
@@ -647,6 +732,15 @@ fn reject_mounted_path<'a>(
     {
         return Err(CloakError::InvalidMount(format!(
             "guest path {guest_path:?} is already mounted"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_relative(path: &str) -> Result<()> {
+    if path.starts_with('/') || path.contains('\0') || path.split('/').any(|part| part == "..") {
+        return Err(CloakError::InvalidMount(format!(
+            "invalid workspace path {path:?}"
         )));
     }
     Ok(())

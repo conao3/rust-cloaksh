@@ -161,6 +161,43 @@ staged changes before `:commit` writes them back to the host.
 `undo` restores the staged state of a `:cow` workspace. It does not revert files
 that `:commit` has already written to the host.
 
+### Workspace checkpoints
+
+Use the REPL to keep several alternatives in one shell session.
+
+```text
+:checkpoint base
+printf 'first' > /work/result
+:checkpoint first
+:checkout base
+printf 'second' > /work/result
+:checkpoint second
+:diff first second
+:snapshots
+:checkout first
+```
+
+A reference is a checkpoint name, a full SHA-256 node ID, or `HEAD` (the last
+captured or restored node). Names are single words. Reusing a name moves it.
+Each node hashes its parent and a canonical representation of all staged
+`:cow` entries, modes, symlink targets and deletions. Unchanged captures reuse
+the current node. The graph retains distinct overlays in memory for the
+session, including automatic pre-command captures beyond the undo limit.
+Use manual snapshot mode to record only explicit captures.
+
+Checkout replaces staged changes on the captured mounts and clears the
+command undo stack on success. Save pending work with `:checkpoint` first.
+Guest RAM and files outside those mounts stay live. Snapshots depend on the
+host base remaining stable across comparisons and restores.
+
+In Rust, `CloakShell::checkpoint` and `checkout` return the node ID.
+`snapshots()` lists IDs, parent IDs, names and the current head. `diff(from, to)`
+returns sorted absolute guest paths in `added`, `modified` and `deleted`.
+For live inspection, use `read_workspace_file("/work", "result")` for bytes,
+`list_workspace_dir("/work", "")` for sorted immediate names including dotfiles,
+and `workspace_diff("/work")` for staged changes against the host.
+These operations consume no undo steps.
+
 The sample host commands are the native `rg` bridge and a mock `gh` that returns
 fixed data; the mock reads its token from `CLOAK_GH_TOKEN`. Use
 `--sample-tools=false` to start without them, and the library API to wrap real CLIs.

@@ -10,6 +10,8 @@
 //! in guest RAM, `env`, `/proc`, or mounted filesystems.
 
 pub mod bridge;
+mod dag;
+pub use dag::{SnapshotDiff, SnapshotNode};
 pub mod error;
 pub mod mcp;
 pub mod mcp_bridge;
