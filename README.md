@@ -1,137 +1,70 @@
-<p align="center">
-  <img src="docs/assets/banner.png" alt="cloaksh: Hybrid Linux shell for AI agents with host-side secrets and fast undo" width="880">
-</p>
-
+<p align="center"><img src="docs/assets/banner.png" alt="cloaksh: Hybrid Linux shell for AI agents with host-side secrets and fast undo" width="880"></p>
 <p align="center"><strong>Hybrid Linux shell for AI agents with host-side secrets and fast undo</strong></p>
+<p align="center"><a href="https://crates.io/crates/cloaksh"><img src="https://img.shields.io/crates/v/cloaksh" alt="crates.io"></a> <a href="https://docs.rs/cloaksh"><img src="https://img.shields.io/docsrs/cloaksh" alt="docs.rs"></a> <a href="https://github.com/conao3/rust-cloaksh/releases"><img src="https://img.shields.io/github/v/release/conao3/rust-cloaksh" alt="GitHub Release"></a> <a href="https://github.com/conao3/rust-cloaksh/actions/workflows/ci.yml"><img src="https://github.com/conao3/rust-cloaksh/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-cloaksh" alt="License: Apache-2.0"></a> <a href="https://github.com/conao3/rust-cloaksh/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-cloaksh?style=flat" alt="GitHub stars"></a></p>
+<p align="center"><a href="#quick-start">Quick start</a> | <a href="#capabilities">Capabilities</a> | <a href="#documentation">Documentation</a> | <a href="#license">License</a></p>
+<h1>cloaksh</h1>
 
-<p align="center">
-  <a href="https://crates.io/crates/cloaksh"><img src="https://img.shields.io/crates/v/cloaksh" alt="crates.io"></a>
-  <a href="https://docs.rs/cloaksh"><img src="https://img.shields.io/docsrs/cloaksh" alt="docs.rs"></a>
-  <a href="https://github.com/conao3/rust-cloaksh/releases"><img src="https://img.shields.io/github/v/release/conao3/rust-cloaksh" alt="GitHub Release"></a>
-  <a href="https://github.com/conao3/rust-cloaksh/actions/workflows/ci.yml"><img src="https://github.com/conao3/rust-cloaksh/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-cloaksh" alt="License: Apache-2.0"></a>
-  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.95%2B-orange" alt="Rust 1.95+"></a>
-  <a href="https://github.com/conao3/rust-cloaksh/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-cloaksh?style=flat" alt="GitHub stars"></a>
-</p>
-
-<p align="center">
-  <a href="#quick-start">Quick start</a> |
-  <a href="#key-capabilities">Capabilities</a> |
-  <a href="#architecture">Architecture</a> |
-  <a href="#library-usage">Library</a> |
-  <a href="#cli-and-mcp">CLI and MCP</a> |
-  <a href="#documentation">Docs</a> |
-  <a href="#development">Development</a>
-</p>
-
-# cloaksh
-
-Running AI agent shell commands directly on your host exposes credentials and lets destructive commands touch real files, while isolating agents inside a container or micro-VM forces you to pass API tokens into guest environment variables and slows down heavy search commands under emulation. **cloaksh** runs a POSIX Linux shell inside an [`unkernel-rs`](https://github.com/NJannasch/unkernel-rs) (`wasmtime` + Linux `aarch64`) micro-VM with no Docker, no KVM, and no root, while bridging selected commands (`/usr/bin/gh`, `/usr/bin/rg`, `/usr/bin/mcp-*`) over `AF_VSOCK` to host-side handlers that keep secrets strictly on the host.
+AI coding agents need a real Linux shell to search files, run builds, and chain Unix pipes, yet granting raw host shell access exposes SSH keys, API tokens, and irreversible filesystem edits. `cloaksh` runs agent commands inside an `unkernel-rs` Linux guest backed by copy-on-write (`:cow`) workspaces and host-bridged commands. Secrets stay on the host, and every workspace state can be rolled back or forked in milliseconds.
 
 ## Quick start
 
+Requires Rust 1.95 or newer when building from source.
+
 ```bash
-# Install prebuilt binary (Linux x86_64/aarch64, macOS aarch64, Windows x86_64)
+# Prebuilt binary via cargo-binstall
 cargo binstall cloaksh
-# Or build from source (requires Rust 1.95+): cargo install cloaksh
 
-# Run a pipeline against an isolated :cow workspace without modifying ./repo
-cloaksh -m ./repo:/work:cow exec --show-diff -- 'rg "TODO" /work > /work/todos.txt'
+# Build from crates.io
+cargo install cloaksh
+
+# Run directly with Nix
+nix run github:conao3/rust-cloaksh
 ```
 
-Running `cargo run --release --example hybrid_agent` demonstrates a 3-stage guest pipe (`gh | rg | upper`), host policy denial, `:cow` diff inspection, and `undo` rollback after `rm -rf /work/*`:
-
-```text
-=== Pipeline output (exit Some(0), 27.2 ms) ===
-#101	FIX MEMORY LEAK IN PARSER	BUG	OPEN
-#103	FIX CRASH BUG ON EMPTY STDIN	BUG	OPEN
-
-=== Policy check (exit Some(126)) ===
-cloaksh policy denied `gh`: subcommand "repo delete" is explicitly denied by host policy
-=== Undo restored snapshot #3 in 74.30 ms ===
-/work/important.txt => production config v1
-=== Staged :cow diff ===
-WorkspaceDiff { guest_path: "/work", created: ["bugs.txt"], modified: [], deleted: [] }
-Host directory untouched before commit: true
-```
-
-## Key capabilities
-
-- **Native host speed with `:cow` overlay awareness**: Heavy tools (`rg`) run natively on the host CPU (~93-330x faster than guest-emulated `grep` on a 5.2 MiB corpus) while reflecting staged `:cow` creations, edits, and deletions.
-- **Zero guest secrets**: API tokens stay in host Rust memory or host child processes (`HostCommandSpec::with_secret_env` / `McpBridgeConfig::with_env`) and never enter guest RAM, `env`, `/proc`, or mounted filesystems.
-- **Shell and MCP pipeline composition**: Host CLIs and external stdio MCP tools (`register_mcp_server`) compose with standard Linux pipes and redirects (`mcp-lookup_issue --id 42 | mcp-upper_text > /work/out.txt`).
-- **Signal propagation**: Guest `SIGINT` / `SIGTERM` / `SIGHUP` propagates to the host `CancellationToken` and terminates wrapped host child process groups immediately.
-- **Fast rollback and branching**: Content-addressed snapshots support `undo(n)`, `checkpoint`, `branch`, `checkout`, and `fork()` across `:cow` workspaces (`WorkspaceFast`, ~5-45 ms) and full guest RAM (`FullRam`, ~74-194 ms).
-
-## Architecture
-
-```text
-+----------------------------------------------------------------------+
-| Guest Linux (unkernel-rs / Wasmtime, air-gapped by default)          |
-|   sh -c 'gh pr list | rg "bug" > /work/bugs.txt'                     |
-|     /usr/bin/gh   /usr/bin/rg   9P2000.L :cow overlay                |
-|     #!/usr/lib/cloaksh/cloak-bridge (65 KiB static aarch64-musl ELF) |
-+------------|----------|----------------------------------------------+
-             | AF_VSOCK (CID 2, port 4242, framed stream + signals)
-+------------v----------v----------------------------------------------+
-| Host Rust Runtime (cloaksh)                                          |
-|   - VsockBridgeServer (concurrent thread per guest invocation)       |
-|   - ProgramRegistry (Rust closures / HostCommandSpec / MCP bridge)   |
-|   - SnapshotHistory (WorkspaceFast :cow / FullRam kw_resume + USTAR) |
-|   - CLI (`exec` / `repl`) & stdio JSON-RPC 2.0 MCP server (`mcp`)    |
-+----------------------------------------------------------------------+
-```
-
-## Library usage
-
-```rust
-use cloaksh::{
-    CloakConfig, CloakShell, HostCommandSpec, McpBridgeConfig, SnapshotMode, SubcommandPolicy,
-    host_command_program, native_rg_program,
-};
-
-let gh_spec = HostCommandSpec::new("gh")
-    .with_policy(SubcommandPolicy::new().allow(["pr", "list"]).deny(["repo", "delete"]))
-    .with_secret_env("GH_TOKEN", "ghp_host_only_secret");
-
-let cfg = CloakConfig::default()
-    .with_cow_mount("./repo", "/work")
-    .with_snapshot_mode(SnapshotMode::FullRam)
-    .with_program(host_command_program("gh", gh_spec)?)
-    .with_program(native_rg_program()?);
-
-let mut shell = CloakShell::boot(cfg)?;
-let out = shell.exec(r#"gh pr list | rg "bug" > /work/bugs.txt"#)?;
-let diff = shell.workspace_diff("/work")?;
-
-shell.exec("rm -rf /work/*")?;
-shell.undo()?;
-let mut branch = shell.fork()?;
-```
-
-## CLI and MCP
+Start an interactive session against a copy-on-write mount of the current directory:
 
 ```bash
-cloaksh -m ./repo:/work:cow exec --show-diff -- 'gh pr list | rg "bug" > /work/bugs.txt'
-cloaksh -m ./repo:/work:cow repl
-cloaksh -m ./repo:/work:cow mcp
+cloaksh --mount .:/work:cow
 ```
 
-The REPL provides `:checkpoint`, `:branch`, `:checkout`, `:diff`, `:undo`, and `:commit`. The stdio MCP server exposes `cloak_exec`, `cloak_undo`, `cloak_snapshot`, `cloak_restore`, `cloak_history`, `cloak_diff`, `cloak_commit`, `cloak_discard`, `cloak_checkpoint`, `cloak_branch`, `cloak_checkout`, `cloak_compare`, `cloak_nodes`, and `cloak_programs`.
+## Example session
+
+Inside a `cloaksh` session, standard Linux pipelines execute in the guest while snapshots isolate risky edits and bridged commands execute authenticated actions on the host:
+
+```text
+cloaksh> ls /work/src | grep '\.rs$' | wc -l
+14
+
+cloaksh> :checkpoint before-refactor
+checkpoint saved: before-refactor
+
+cloaksh> sed -i 's/old_name/new_name/g' /work/src/*.rs
+cloaksh> :rollback before-refactor
+workspace restored to: before-refactor
+
+cloaksh> env | grep -i token
+(no output: host secrets stay outside the guest)
+```
+
+| Concern | Direct host shell | `cloaksh` |
+| --- | --- | --- |
+| Guest visibility of host tokens and SSH keys | Exposed to every subprocess | Zero secrets in guest environment |
+| Undoing destructive file edits | Manual git reset or lost work | Instant `:cow` snapshot rollback and fork |
+| Authenticated external commands | Runs with full shell access | Executed through explicit host-bridged commands |
+
+## Capabilities
+
+- **Real Linux pipelines**: Runs POSIX commands, pipes, and redirections inside an `unkernel-rs` guest.
+- **Copy-on-write workspaces (`:cow`)**: Captures workspace snapshots for fast undo, checkpoint restore, and branching experiments.
+- **Host-side secrets**: Bridges approved commands to the host so credentials remain outside the guest filesystem and environment.
+- **Interactive REPL and MCP server**: Supports both human terminal sessions and automated agent tool calls over MCP.
 
 ## Documentation
 
-- [Security boundaries, workspace checkpoints, REPL, MCP tools, and release guide](docs/reference.md)
-
-## Development
-
-```bash
-nix develop       # provides rustc, cargo, clippy, rustfmt, ripgrep, and CROSS_CC
-make check        # cargo fmt --check + clippy -D warnings + unit tests + cargo package --list
-make test-e2e     # live VM E2E verification and benchmarks
-make guest        # rebuild guest/cloak-bridge.aarch64 from guest/cloak-bridge.c
-```
+- [docs/reference.md](docs/reference.md): Security boundaries, `:cow` checkpoints, REPL commands, host-bridged command configuration, and MCP tools.
+- [crates.io/crates/cloaksh](https://crates.io/crates/cloaksh): Published crate releases (`0.2.0`).
+- [docs.rs/cloaksh](https://docs.rs/cloaksh): Rust API documentation.
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+Licensed under the [Apache License, Version 2.0](LICENSE). Copyright `conao3`.
