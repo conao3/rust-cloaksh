@@ -267,7 +267,11 @@ impl Dag {
                 hash.update(b"cloaksh-node-v2");
                 hash.update(parent.as_deref().unwrap_or_default());
                 hash.update(tree);
-                let id = format!("{:x}", hash.finalize());
+                let id: String = hash
+                    .finalize()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
                 let parent = parent.clone();
                 self.nodes
                     .entry(id.clone())
